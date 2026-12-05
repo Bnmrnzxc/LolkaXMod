@@ -27,7 +27,7 @@ pkgbase = lolka-x-bin
 	depends = hicolor-icon-theme
 	depends = libva
 	optdepends = intel-media-driver: hardware video encoding/decoding (VAAPI) on Intel
-	optdepends = libva-intel-driver: hardware video encoding/decoding (VAAPI) on Intel up to Haswell
+	optdepends = libva-intel-driver: hardware video encoding (VAAPI) on Intel up to Haswell
 	optdepends = nvidia-utils: hardware video encoding (NVENC) on NVIDIA
 	optdepends = gtk3: native GTK dialogs and theme
 	provides = lolka-x=2.0.48
@@ -36,6 +36,8 @@ pkgbase = lolka-x-bin
 	options = !strip
 	options = !debug
 	source = lolka-x-2.0.48-x86_64.pkg.tar.zst::https://cdn.lolka.app/desktop/linux/2.0.48/lolka-x-bin-2.0.48-1-x86_64.pkg.tar.zst
+	source = patch-lolkax.py
 	sha512sums = 18b96a41b53d9b17b23399f5a32d6154548d2c4a06743388ca6c6a5e8a7900fe71a3a370654ab036c6f111c2a0665acdc67e14f5f82cecd7960a4b7f963d038d
+	sha512sums = e49f6b9ddff211632f94893f6e14cf5be36281064130a8ff74c2a1b72e111ba86aceee748f15d3054a84c869176ba3b730717de31d6dd4e3b6888b19321fe597
 
 pkgname = lolka-x-bin
