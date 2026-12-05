@@ -35,7 +35,6 @@ premium-флагов. Один патч вместо костылей под к�
   sudo python3 patch-lolkax.py            # применить
   sudo python3 patch-lolkax.py --revert   # откатить (вернуть оригинал)
 """
-import struct
 import sys
 
 DEFAULT_BIN = "/opt/lolka-x/bin/lolka-x"
@@ -71,28 +70,6 @@ PATCH = {
 }
 
 
-def load_segments(data: bytes):
-    """PT_LOAD-сегменты ELF: (vaddr, file_off, filesz) для отчёта."""
-    e_phoff = struct.unpack_from("<Q", data, 0x20)[0]
-    e_phentsize = struct.unpack_from("<H", data, 0x36)[0]
-    e_phnum = struct.unpack_from("<H", data, 0x38)[0]
-    segs = []
-    for i in range(e_phnum):
-        off = e_phoff + i * e_phentsize
-        p_type, _ = struct.unpack_from("<II", data, off)
-        p_offset, p_vaddr, _, p_filesz, _ = struct.unpack_from("<QQQQQ", data, off + 8)
-        if p_type == 1:
-            segs.append((p_vaddr, p_offset, p_filesz))
-    return segs
-
-
-def foff_to_vaddr(segs, foff: int):
-    for va, off, sz in segs:
-        if off <= foff < off + sz:
-            return va + (foff - off)
-    return None
-
-
 def apply_sub(data: bytearray, sub: dict, revert: bool):
     """Вернуть 'written' | 'already' | None (ни одного состояния не найдено)."""
     find, repl = (sub["patched"], sub["orig"]) if revert else (sub["orig"], sub["patched"])
@@ -118,7 +95,6 @@ def main() -> None:
 
     with open(binpath, "rb") as f:
         data = bytearray(f.read())
-    segs = load_segments(bytes(data))
 
     results = []
     changed = 0
