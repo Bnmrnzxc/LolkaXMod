@@ -38,6 +38,6 @@ pkgbase = lolka-x-bin
 	source = lolka-x-2.0.48-x86_64.pkg.tar.zst::https://cdn.lolka.app/desktop/linux/2.0.48/lolka-x-bin-2.0.48-1-x86_64.pkg.tar.zst
 	source = patch-lolkax.py
 	sha512sums = 18b96a41b53d9b17b23399f5a32d6154548d2c4a06743388ca6c6a5e8a7900fe71a3a370654ab036c6f111c2a0665acdc67e14f5f82cecd7960a4b7f963d038d
-	sha512sums = e49f6b9ddff211632f94893f6e14cf5be36281064130a8ff74c2a1b72e111ba86aceee748f15d3054a84c869176ba3b730717de31d6dd4e3b6888b19321fe597
+	sha512sums = ba37d89f8f030fdfbb1ab7b4c6f083b8d16f4880b258c4c3fe795a1322d42514b49cfa9018aea49db62d5b9c68a6899b41f56cfaf62cb6997ef8f105f3fd9eff
 
 pkgname = lolka-x-bin
