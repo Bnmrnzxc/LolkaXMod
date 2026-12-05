@@ -1,0 +1,7 @@
+# Артефакты сборки makepkg
+src/
+pkg/
+*.pkg.tar.zst
+
+# Python-кэш
+__pycache__/
