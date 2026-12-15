@@ -1,12 +1,12 @@
 // ui-screenshot.mjs — offscreen-скриншот окна LolkaXMod Installer (B3).
 // Запуск: LOLKAX_INSTALL_DIR=<каталог клиента> electron --no-sandbox tests/ui-screenshot.mjs
-// (из каталога installer/). Пишет PNG в путь из LOLKAX_SHOT или
-// /home/bnmrn/.hermes/profiles/main/cache/scratch/lolkaxmod-installer-ui.png.
+// (из каталога installer/). Пишет PNG в путь из LOLKAX_SHOT или во временный каталог ОС.
 //
 // Скрипт сам является main-процессом, поэтому регистрирует те же IPC-хендлеры,
 // что и main.mjs (detect/meta/dialog/backend:*), но со своим окном.
 
 import { app, BrowserWindow, ipcMain } from 'electron';
+import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +19,7 @@ const INSTALLER_DIR = path.resolve(HERE, '..');
 const BACKEND_PATH = path.join(INSTALLER_DIR, 'src', 'backend.mjs');
 const OUT =
   process.env.LOLKAX_SHOT ??
-  '/home/bnmrn/.hermes/profiles/main/cache/scratch/lolkaxmod-installer-ui.png';
+  path.join(os.tmpdir(), 'lolkaxmod-installer-ui.png');
 
 function targetDir() {
   return process.env.LOLKAX_INSTALL_DIR ?? '/opt/lolka-x';

@@ -5,7 +5,7 @@
 // system-root (etc/pacman.d + etc/apt/apt.conf.d) на каждый фикстур,
 // без касания системного /opt/lolka-x, /etc, /usr/local и без sudo/pkexec.
 //
-// Фикстуры: LOLKAX_CLEAN_BIN (по умолчанию scratch-копия 2.0.65) + реальный patches.json.
+// Фикстуры: LOLKAX_CLEAN_BIN (путь к чистому бинарнику Lolka X) + реальный patches.json.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -25,17 +25,17 @@ const REPO_DIR = path.resolve(INSTALLER_DIR, '..');
 const PATCHES_PATH = path.join(REPO_DIR, 'patches.json');
 const BACKEND = path.join(INSTALLER_DIR, 'src', 'backend.mjs');
 const APPLY_PY_SRC = path.join(INSTALLER_DIR, 'resources', 'lolkaxmod-hook-apply.py');
-const CLEAN_BIN =
-  process.env.LOLKAX_CLEAN_BIN ??
-  '/home/bnmrn/.hermes/profiles/main/cache/scratch/lolkax-a1/opt/lolka-x/bin/lolka-x';
+const CLEAN_BIN = process.env.LOLKAX_CLEAN_BIN ?? '';
 
-const available = fs.existsSync(CLEAN_BIN) && fs.existsSync(PATCHES_PATH);
-const skipReason = available ? false : `чистый бинарник не найден: ${CLEAN_BIN}`;
+const available = Boolean(CLEAN_BIN) && fs.existsSync(CLEAN_BIN) && fs.existsSync(PATCHES_PATH);
+const skipReason = available
+  ? false
+  : 'чистый бинарник не задан (передайте LOLKAX_CLEAN_BIN=/path/to/clean/lolka-x)';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lolkax-b2-'));
 
-const cleanBuf = fs.readFileSync(CLEAN_BIN);
-const cleanSha = crypto.createHash('sha256').update(cleanBuf).digest('hex');
+const cleanBuf = available ? fs.readFileSync(CLEAN_BIN) : null;
+const cleanSha = cleanBuf ? crypto.createHash('sha256').update(cleanBuf).digest('hex') : null;
 const subsDoc = JSON.parse(fs.readFileSync(PATCHES_PATH, 'utf8'));
 const allSubIds = subsDoc.platforms.linux.subs.map((s) => s.id);
 
@@ -95,7 +95,7 @@ test('status чистой копии: JSON, clean, без бэкапа и без
   assert.equal(json.cmd, 'status');
   assert.equal(json.found, true);
   assert.equal(json.state, 'clean');
-  assert.equal(json.version, '2.0.65');
+  assert.match(json.version ?? '', /^\d+\.\d+\.\d+$/);
   assert.equal(json.backupExists, false);
   assert.equal(json.autoRepatchInstalled, false);
   assert.equal(json.hook, null);

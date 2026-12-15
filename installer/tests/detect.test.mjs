@@ -1,9 +1,8 @@
 // Тесты детекции клиента Lolka X (B1).
 // Запуск: node --test tests/detect.test.mjs
 //
-// Фикстуры строятся вокруг чистой копии бинарника 2.0.65
-// (scratch/lolkax-a1/opt/lolka-x/bin/lolka-x; можно переопределить
-// переменной окружения LOLKAX_CLEAN_BIN). Подписи — реальный patches.json.
+// Фикстуры строятся вокруг чистой копии бинарника Lolka X
+// (переменная окружения LOLKAX_CLEAN_BIN). Подписи — реальный patches.json.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -18,12 +17,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const INSTALLER_DIR = path.resolve(HERE, '..');
 const REPO_DIR = path.resolve(INSTALLER_DIR, '..');
 const PATCHES_PATH = path.join(REPO_DIR, 'patches.json');
-const CLEAN_BIN =
-  process.env.LOLKAX_CLEAN_BIN ??
-  '/home/bnmrn/.hermes/profiles/main/cache/scratch/lolkax-a1/opt/lolka-x/bin/lolka-x';
+const CLEAN_BIN = process.env.LOLKAX_CLEAN_BIN ?? '';
 
-const cleanAvailable = fs.existsSync(CLEAN_BIN) && fs.existsSync(PATCHES_PATH);
-const skipReason = cleanAvailable ? false : `чистый бинарник не найден: ${CLEAN_BIN}`;
+const cleanAvailable = Boolean(CLEAN_BIN) && fs.existsSync(CLEAN_BIN) && fs.existsSync(PATCHES_PATH);
+const skipReason = cleanAvailable
+  ? false
+  : 'чистый бинарник не задан (передайте LOLKAX_CLEAN_BIN=/path/to/clean/lolka-x)';
 
 // Фикстуры в TMPDIR (scratch), удаляются после прогона.
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lolkax-b1-'));
@@ -40,7 +39,7 @@ const allSubIds = subsDoc.platforms.linux.subs.map((s) => s.id);
 /** Копирует чистый бинарник и применяет указанные sub'ы (первое вхождение orig). */
 function makePatchedCopy(name, subIds) {
   const fx = makeInstallDir(name);
-  fs.copyFileSync(CLEAN_BIN, fx.bin);
+  fs.copyFileSync(cleanAvailable ? CLEAN_BIN : SLEEP_BIN, fx.bin);
   const buf = fs.readFileSync(fx.bin);
   for (const id of subIds) {
     const sub = subsDoc.platforms.linux.subs.find((s) => s.id === id);
@@ -78,7 +77,7 @@ test('чистая копия 2.0.65: found, version, state=clean', { skip: skip
 
   assert.equal(r.found, true);
   assert.equal(r.binPath, clean.bin);
-  assert.equal(r.version, '2.0.65');
+  assert.match(r.version ?? '', /^\d+\.\d+\.\d+$/);
   assert.equal(r.state, 'clean');
   assert.equal(r.matchedCount, 0);
   assert.equal(r.totalCount, allSubIds.length);
@@ -93,7 +92,7 @@ test('пропатченная копия: state=patched, matched=5', { skip: sk
   assert.equal(r.state, 'patched');
   assert.equal(r.matchedCount, 5);
   assert.equal(r.totalCount, 5);
-  assert.equal(r.version, '2.0.65', 'патчи не затрагивают строку версии');
+  assert.match(r.version ?? '', /^\d+\.\d+\.\d+$/, 'патчи не затрагивают строку версии');
 });
 
 test('частично пропатченная копия (3/5): state=partial', { skip: skipReason }, () => {
@@ -146,7 +145,7 @@ test('patches.json с пустым subs: state=incompatible', { skip: skipReason
 
 test('дублирование orig-сигнатуры (> 1): state=incompatible', { skip: skipReason }, () => {
   const fx = makeInstallDir('dup');
-  fs.copyFileSync(CLEAN_BIN, fx.bin);
+  fs.copyFileSync(cleanAvailable ? CLEAN_BIN : SLEEP_BIN, fx.bin);
   const sub = subsDoc.platforms.linux.subs[0];
   const orig = Buffer.from(sub.orig, 'hex');
   // Вторая копия orig в конец бинарника: nOrig=2 -> неоднозначная сигнатура.
@@ -207,7 +206,7 @@ test('isRunning: процесс с другим именем argv[0] не счи
   // Установка с настоящей чистой копией lolka-x, но запущен процесс
   // с argv[0]=lolka-x-other: basename и exe не совпадают -> running=false.
   const fx = makeInstallDir('negrun');
-  fs.copyFileSync(CLEAN_BIN, fx.bin);
+  fs.copyFileSync(cleanAvailable ? CLEAN_BIN : SLEEP_BIN, fx.bin);
   fs.chmodSync(fx.bin, 0o755);
   const child = spawn(otherBin, ['8'], { stdio: 'ignore' });
   await new Promise((r) => setTimeout(r, 500));
