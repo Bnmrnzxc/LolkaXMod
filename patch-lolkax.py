@@ -2,6 +2,9 @@
 """LolkaXMod — ЕДИНЫЙ патч «premium-flags»: разлочить всё из точки установки
 premium-флагов. Один патч вместо костылей под каждую функцию.
 
+Сигнатуры подстановок лежат в `patches.json` рядом со скриптом — единый
+источник для этого CLI и будущего Node.js Installer (платформа `linux`).
+
 В конструкторе ElectronSourcePicker (C2) проставляются два premium-флага,
 которые читают ВСЕ гейты пикера:
 
@@ -21,57 +24,56 @@ premium-флагов. Один патч вместо костылей под к�
 не затирается позже.
 
 Меню ДЕЙСТВУЮЩЕГО эфира (in-stream) берёт premium из ДРУГОГО источника
-(Session::self()->0x8c), а не из picker-флагов 0x1d3/0x1d4 — поэтому замок
-на 60/90 fps в нём отдельный. Два сабпатча это чинят:
+(Session::self()->0x8c), а не из picker-флагов 0x1d3/0x1d4 — поэтому замки
+в нём отдельные. Три сабпатча это чинят:
   * 60fps locked -> 0  (xor %ecx,%ecx + nops)
   * 90fps locked -> 0  (mov $0x0,%bpl вместо xor $0x1,%bpl)
+  * streamResolutionOptions: test %esi,%esi; je +0x100 -> 6×nop
+    (in-stream замок разрешения качества: без перехода в ветку «заблокировано»
+    список качеств остаётся полностью доступен)
 Они безвредны; патч встраивается в PKGBUILD (`package()`), поэтому при
 переустановке не слетает.
 
 Поиск — по уникальным байтовым контекстам: не зависят от nm/мейнгла и от
 сдвига адресов при обновлении пакета. Перед записью сверяется ожидаемое
-состояние байтов (сигScan-страховка). Идемпотентен.
+состояние байтов (scan-страховка). Идемпотентен.
 
 Использование:
-  sudo python3 patch-lolkax.py            # применить
-  sudo python3 patch-lolkax.py --revert   # откатить (вернуть оригинал)
+  sudo python3 patch-lolkax.py               # применить
+  sudo python3 patch-lolkax.py --revert      # откатить (вернуть оригинал)
+  python3 patch-lolkax.py --check [binpath]  # read-only статус подстановок
 """
+import json
 import sys
+from pathlib import Path
 
 DEFAULT_BIN = "/opt/lolka-x/bin/lolka-x"
-
-PATCH = {
-    "name": "premium-flags",
-    "subs": [
-        {
-            "desc": "0x1d3 permissions&1 -> 1",
-            # and $0x1,%al; mov %al,0x1d3(%rbx)
-            "orig": bytes.fromhex("24018883d3010000"),
-            "patched": bytes.fromhex("b0018883d3010000"),
-        },
-        {
-            "desc": "0x1d4 tier>0 -> 1",
-            # setg 0x1d4(%rbx)  ->  movb $0x1,0x1d4(%rbx)
-            "orig": bytes.fromhex("0f9f83d4010000"),
-            "patched": bytes.fromhex("c683d401000001"),
-        },
-        {
-            "desc": "60fps locked -> 0 (in-stream menu)",
-            # mov %ebp,%ecx; not %cl; and %al,%cl  ->  xor %ecx,%ecx + nops
-            "orig": bytes.fromhex("89e9f6d120c1"),
-            "patched": bytes.fromhex("31c990909090"),
-        },
-        {
-            "desc": "90fps locked -> 0 (in-stream menu)",
-            # xor $0x1,%bpl  ->  mov $0x0,%bpl
-            "orig": bytes.fromhex("4080f50140886c2418"),
-            "patched": bytes.fromhex("40c6c50040886c2418"),
-        },
-    ],
-}
+PATCHES_JSON = Path(__file__).resolve().parent / "patches.json"
+PLATFORM = "linux"
 
 
-def apply_sub(data: bytearray, sub: dict, revert: bool):
+def load_patch() -> dict:
+    """Прочитать сигнатуры из patches.json (рядом со скриптом)."""
+    with open(PATCHES_JSON, "rb") as f:
+        doc = json.load(f)
+    plat = doc["platforms"][PLATFORM]
+    subs = [
+        {
+            "id": s["id"],
+            "desc": s["desc"],
+            "orig": bytes.fromhex(s["orig"]),
+            "patched": bytes.fromhex(s["patched"]),
+        }
+        for s in plat["subs"]
+    ]
+    if not subs:
+        raise SystemExit(
+            f"ERROR: в {PATCHES_JSON} нет подстановок для платформы {PLATFORM!r}"
+        )
+    return {"name": plat["name"], "subs": subs}
+
+
+def apply_sub(data: bytearray, patch: dict, sub: dict, revert: bool):
     """Вернуть 'written' | 'already' | None (ни одного состояния не найдено)."""
     find, repl = (sub["patched"], sub["orig"]) if revert else (sub["orig"], sub["patched"])
     n = data.count(find)
@@ -80,7 +82,7 @@ def apply_sub(data: bytearray, sub: dict, revert: bool):
         return "already" if data.count(repl) else None
     if n > 1:
         raise SystemExit(
-            f"ERROR [{PATCH['name']}]: контекст для {sub['desc']} найден {n}× "
+            f"ERROR [{patch['name']}]: контекст для {sub['id']} найден {n}× "
             f"(ожидался 1) — бинарник изменился, пересмотреть патч"
         )
     idx = data.find(find)
@@ -88,35 +90,76 @@ def apply_sub(data: bytearray, sub: dict, revert: bool):
     return "written"
 
 
+def check_sub(data: bytearray, sub: dict) -> tuple[str, int, int]:
+    """Read-only статус: ('orig'|'patched'|'ambiguous'|'missing', n_orig, n_patched)."""
+    n_orig = data.count(sub["orig"])
+    n_patched = data.count(sub["patched"])
+    if n_orig == 1 and n_patched == 0:
+        return "orig", n_orig, n_patched
+    if n_patched == 1 and n_orig == 0:
+        return "patched", n_orig, n_patched
+    if n_orig or n_patched:
+        return "ambiguous", n_orig, n_patched
+    return "missing", n_orig, n_patched
+
+
+def run_check(data: bytearray, patch: dict, binpath: str) -> None:
+    ok = 0
+    lines = []
+    for sub in patch["subs"]:
+        state, n_orig, n_pat = check_sub(data, sub)
+        if state == "orig":
+            ok += 1
+            lines.append(f"  {sub['id']}:orig (не пропатчено)")
+        elif state == "patched":
+            ok += 1
+            lines.append(f"  {sub['id']}:пропатчено")
+        else:
+            lines.append(
+                f"  {sub['id']}:ОШИБКА state={state} orig={n_orig} patched={n_pat}"
+            )
+    print(f"CHECK [{patch['name']}] @ {binpath}:")
+    print("\n".join(lines))
+    print(f"{'OK' if ok == len(patch['subs']) else 'FAIL'}: {ok}/{len(patch['subs'])}")
+    raise SystemExit(0 if ok == len(patch["subs"]) else 1)
+
+
 def main() -> None:
     args = sys.argv[1:]
     revert = "--revert" in args
-    args = [a for a in args if a != "--revert"]
+    check = "--check" in args
+    args = [a for a in args if a not in ("--revert", "--check")]
     binpath = args[0] if args else DEFAULT_BIN
+
+    patch = load_patch()
 
     with open(binpath, "rb") as f:
         data = bytearray(f.read())
 
+    if check:
+        run_check(data, patch, binpath)
+        return
+
     results = []
     changed = 0
-    for sub in PATCH["subs"]:
-        state = apply_sub(data, sub, revert)
+    for sub in patch["subs"]:
+        state = apply_sub(data, patch, sub, revert)
         if state is None:
             raise SystemExit(
-                f"ERROR [{PATCH['name']}]: не найдено ни orig-ни patched-состояние для "
-                f"{sub['desc']} — функция/кодировка изменились, пересмотреть патч"
+                f"ERROR [{patch['name']}]: не найдено ни orig-ни patched-состояние для "
+                f"{sub['id']} ({sub['desc']}) — функция/кодировка изменились, пересмотреть патч"
             )
         if state == "written":
             changed += 1
-            results.append(f"{sub['desc']}: ✎")
+            results.append(f"{sub['id']}: ✎")
         else:
-            results.append(f"{sub['desc']}: уже {'откачено' if revert else 'пропатчено'}")
+            results.append(f"{sub['id']}: уже {'откачено' if revert else 'пропатчено'}")
 
-    if changed == len(PATCH["subs"]) or (changed and not revert):
+    if changed == len(patch["subs"]) or (changed and not revert):
         status = "REVERTED" if revert else "PATCHED"
     else:
         status = "OK"
-    print(f"{status} [{PATCH['name']}]: " + " | ".join(results) + f"  @ {binpath}")
+    print(f"{status} [{patch['name']}]: " + " | ".join(results) + f"  @ {binpath}")
 
     if changed:
         with open(binpath, "wb") as f:

@@ -1,0 +1,65 @@
+name: Build LolkaXMod Installer (Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (AppImage + deb)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: installer/package-lock.json
+
+      - name: Install dependencies
+        working-directory: installer
+        run: npm ci
+
+      - name: Run tests
+        working-directory: installer
+        run: npm test
+
+      - name: Build Linux distributions (AppImage + deb)
+        working-directory: installer
+        run: npm run dist:linux
+
+      - name: Verify packaged resources
+        working-directory: installer
+        run: |
+          set -euo pipefail
+          for f in patches.json backend.mjs detect.mjs hooks.mjs lolkaxmod-hook-apply.py; do
+            test -f "dist/linux-unpacked/resources/$f" || { echo "missing resources/$f"; exit 1; }
+          done
+          echo "resources OK"
+
+      - name: Checksums
+        working-directory: installer
+        run: |
+          set -euo pipefail
+          cd dist
+          for f in *.AppImage *.deb; do
+            [ -e "$f" ] || continue
+            sha256sum "$f" > "$f.sha256"
+          done
+          ls -la *.AppImage *.deb *.sha256
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lolkaxmod-installer-linux
+          path: |
+            installer/dist/*.AppImage
+            installer/dist/*.deb
+            installer/dist/*.sha256
+          if-no-files-found: error

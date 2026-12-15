@@ -1,0 +1,71 @@
+{
+  "name": "lolkaxmod-installer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LolkaXMod Installer — кроссплатформенный установщик модов Lolka X (Linux/Windows)",
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/detect.test.mjs tests/backend.test.mjs tests/ui.test.mjs",
+    "smoke": "LOLKAX_SMOKE=1 electron .",
+    "dist:linux": "electron-builder --linux",
+    "dist:appimage": "electron-builder --linux AppImage"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "org.lolkax.installer",
+    "productName": "LolkaXMod Installer",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "src/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../patches.json",
+        "to": "patches.json"
+      },
+      {
+        "from": "src/backend.mjs",
+        "to": "backend.mjs"
+      },
+      {
+        "from": "src/detect.mjs",
+        "to": "detect.mjs"
+      },
+      {
+        "from": "src/hooks.mjs",
+        "to": "hooks.mjs"
+      },
+      {
+        "from": "resources/lolkaxmod-hook-apply.py",
+        "to": "lolkaxmod-hook-apply.py"
+      }
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Utility",
+      "maintainer": "bnmrn",
+      "synopsis": "Установщик модов Lolka X"
+    },
+    "deb": {
+      "depends": [
+        "pkexec",
+        "libgtk-3-0",
+        "libnss3",
+        "libasound2t64"
+      ]
+    }
+  }
+}

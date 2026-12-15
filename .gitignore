@@ -1,7 +1,11 @@
 # Артефакты сборки makepkg
-src/
-pkg/
+/src/
+/pkg/
 *.pkg.tar.zst
 
 # Python-кэш
 __pycache__/
+
+# Electron installer
+installer/node_modules/
+installer/dist/

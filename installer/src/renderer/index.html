@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'" />
+  <title>LolkaXMod Installer</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main>
+    <header class="brand">
+      <!-- Светлый LM-шестигранник 24px, цвет наследует currentColor -->
+      <svg class="logo" width="24" height="24" viewBox="0 0 24 24" fill="none"
+           stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+        <polygon points="12,2 20.66,7 20.66,17 12,22 3.34,17 3.34,7"></polygon>
+        <text x="12" y="14.6" text-anchor="middle" font-size="6.5" font-weight="700"
+              font-family="system-ui, sans-serif" fill="currentColor" stroke="none">LM</text>
+      </svg>
+      <h1>LolkaXMod</h1>
+      <span id="installer-version" class="installer-version"></span>
+    </header>
+
+    <section class="cards" aria-label="Состояние">
+      <article class="card">
+        <h2>Клиент</h2>
+        <p id="client">—</p>
+      </article>
+      <article class="card">
+        <h2>Версия</h2>
+        <p id="version">—</p>
+      </article>
+      <article class="card">
+        <h2>Статус</h2>
+        <p id="state">—</p>
+        <p id="auto-repatch-indicator" class="indicator">—</p>
+      </article>
+    </section>
+
+    <button id="choose-dir-btn" class="secondary" type="button">Выбрать папку…</button>
+
+    <label class="option">
+      <input id="auto-repatch" type="checkbox" checked />
+      Автоматически перенакатывать после обновлений Lolka X
+    </label>
+
+    <p id="short-status" class="short-status" role="status">Проверка клиента…</p>
+
+    <details>
+      <summary>Подробности</summary>
+      <p id="target-dir" class="target-dir"></p>
+      <pre id="details">—</pre>
+    </details>
+
+    <div class="actions">
+      <button id="install-btn" class="primary" type="button" disabled>Установить / обновить</button>
+      <div class="actions-row">
+        <button id="uninstall-btn" class="secondary" type="button" disabled>Удалить мод</button>
+        <button id="restore-btn" class="secondary" type="button" disabled>Восстановить Lolka X</button>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="renderer.js"></script>
+</body>
+</html>

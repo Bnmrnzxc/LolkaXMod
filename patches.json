@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "platforms": {
+    "linux": {
+      "name": "premium-flags",
+      "subs": [
+        {
+          "id": "permissions-0x1d3",
+          "desc": "0x1d3 permissions&1 -> 1",
+          "orig": "24018883d3010000",
+          "patched": "b0018883d3010000"
+        },
+        {
+          "id": "tier-0x1d4",
+          "desc": "0x1d4 tier>0 -> 1",
+          "orig": "0f9f83d4010000",
+          "patched": "c683d401000001"
+        },
+        {
+          "id": "instream-60fps-gate",
+          "desc": "60fps locked -> 0 (in-stream menu)",
+          "orig": "4585e40f9ec089e9f6d120c1884c2458",
+          "patched": "4585e40f9ec031c990909090884c2458"
+        },
+        {
+          "id": "instream-90fps-gate",
+          "desc": "90fps locked -> 0 (in-stream menu)",
+          "orig": "4080f50140886c2418",
+          "patched": "40c6c50040886c2418"
+        },
+        {
+          "id": "instream-resolution-gate",
+          "desc": "streamResolutionOptions je -> 6x nop (in-stream quality)",
+          "orig": "85f60f84000100000f1001488b01488b49100f290424",
+          "patched": "85f69090909090900f1001488b01488b49100f290424"
+        }
+      ]
+    },
+    "windows": {
+      "name": "premium-flags",
+      "subs": []
+    }
+  }
+}

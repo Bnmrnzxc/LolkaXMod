@@ -1,0 +1,244 @@
+// detect.mjs — детекция клиента Lolka X. Чистый Node.js (ESM), без Electron.
+//
+// detectClient(installDir, patchesPath) -> {
+//   found, binPath, version, state, matchedCount, totalCount, running
+// }
+// state: 'clean' | 'patched' | 'partial' | 'incompatible' | 'not_found'
+//
+// Правила состояния (ревью B1):
+// - Для каждого sub из patches.json ровно одно из состояний с count === 1:
+//   (nOrig === 1 && nPatched === 0) — clean, или (nPatched === 1 && nOrig === 0) — patched.
+// - Любое дублирование (> 1), одновременное присутствие обоих состояний или
+//   отсутствие обеих сигнатур -> общий статус 'incompatible'.
+// - Пустой/отсутствующий patches.json (subs.length === 0) -> 'incompatible'.
+//
+// Facts:
+// - Путь по умолчанию на Linux: /opt/lolka-x (бинарник /opt/lolka-x/bin/lolka-x).
+// - Версия (напр. "2.0.65") хранится внутри бинарника как UTF-16LE-строка и
+//   читается прямо из файла — без зависимости от pacman -Q / dpkg.
+// - Сигнатуры подстановок берутся из patches.json (schemaVersion=1,
+//   platforms.<linux|windows>.subs[].orig/patched — hex-байты).
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+// Кандидаты расположения бинарника внутри installDir (Linux-first, Windows — заглушка до B2).
+const BIN_CANDIDATES = ['bin/lolka-x', 'lolka-x', 'bin/lolka-x.exe', 'lolka-x.exe'];
+
+/** hex-строка -> Buffer; null если строка невалидна. */
+function hexToBuf(hex) {
+  if (typeof hex !== 'string' || hex.length === 0 || hex.length % 2 !== 0) return null;
+  if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
+  return Buffer.from(hex, 'hex');
+}
+
+/** Сколько раз needle встречается в haystack (пересечения учитываются). */
+function countOccurrences(haystack, needle) {
+  if (!needle || needle.length === 0) return 0;
+  let count = 0;
+  let idx = haystack.indexOf(needle);
+  while (idx !== -1) {
+    count++;
+    idx = haystack.indexOf(needle, idx + 1);
+  }
+  return count;
+}
+
+/**
+ * Извлекает версию клиента из буфера бинарника.
+ * Версия — UTF-16LE-строка вида "X.Y.Z[.W]" (на 2.0.65 — единственное
+ * вхождение "2.0.65",offset ~35309712). Машина кода содержит мусорные
+ * UTF-16LE-совпадения (напр. "127.0.0.1" встречается чаще), поэтому
+ * кандидат выбирается по близости к подстроке "lolka" (версия лежит в
+ * строковом блоке рядом с именем клиента), при равенстве дистанции —
+ * по частоте. Fallback без "lolka" — самый частый кандидат.
+ */
+export function extractVersion(buf) {
+  const views = buf.length % 2 === 0 ? [buf] : [buf, buf.subarray(1)];
+  const candidates = []; // { v, pos }
+  const lolkaPositions = [];
+  for (const view of views) {
+    const text = view.toString('utf16le');
+    const vRe = /(?:^|[^\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?)(?![\d.])/g;
+    let m;
+    while ((m = vRe.exec(text)) !== null) {
+      candidates.push({ v: m[1], pos: m.index + m[0].length - m[1].length });
+    }
+    const lRe = /lolka/gi;
+    while ((m = lRe.exec(text)) !== null) lolkaPositions.push(m.index);
+  }
+  if (candidates.length === 0) return null;
+
+  if (lolkaPositions.length === 0) {
+    const freq = new Map();
+    for (const c of candidates) freq.set(c.v, (freq.get(c.v) || 0) + 1);
+    return [...freq.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  }
+
+  for (const c of candidates) {
+    let dist = Infinity;
+    for (const l of lolkaPositions) {
+      const d = Math.abs(c.pos - l);
+      if (d < dist) dist = d;
+    }
+    c.dist = dist;
+  }
+  candidates.sort((a, b) => a.dist - b.dist);
+  return candidates[0].v;
+}
+
+/** Первый существующий бинарник клиента внутри installDir; null если нет. */
+export function findBinPath(installDir) {
+  for (const cand of BIN_CANDIDATES) {
+    const p = path.join(installDir, cand);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+/**
+ * Запущен ли процесс с данным бинарником.
+ * Linux (ревью B2 #4): точное сравнение путей —
+ * /proc/<pid>/exe === binReal либо полный argv[0] === binPath / binReal
+ * (в т.ч. resolved argv[0]); basename используется только если путь
+ * процесса не удалось зарезолвить (нет /proc/<pid>/exe). Собственный
+ * process.pid пропускается.
+ * win32: tasklist по имени образа.
+ */
+export function isRunning(binPath) {
+  const base = path.basename(binPath).toLowerCase();
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('tasklist', ['/NH', '/FO', 'CSV'], { encoding: 'utf8' });
+      return out.toLowerCase().includes(base);
+    } catch {
+      return false;
+    }
+  }
+  const selfPid = process.pid;
+  let binReal = null;
+  try {
+    binReal = fs.realpathSync(binPath);
+  } catch {
+    // бинарник недоступен — остаётся только точное сравнение с argv[0]
+  }
+  const binAbs = path.resolve(binPath);
+  try {
+    for (const entry of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry) || Number(entry) === selfPid) continue;
+      let argv0 = null;
+      try {
+        // Только argv[0], а не все аргументы cmdline.
+        argv0 = fs.readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0')[0];
+      } catch {
+        // нет доступа к cmdline процесса — пропускаем
+      }
+      let exe = null;
+      try {
+        // /proc/<pid>/exe — реальный путь к исполняемому файлу.
+        exe = fs.readlinkSync(`/proc/${entry}/exe`);
+      } catch {
+        // процесс уже завершился / нет доступа
+      }
+
+      // Точное сравнение: exe процесса === binReal.
+      if (exe && binReal && exe === binReal) return true;
+      if (!argv0) continue;
+      // Полный argv[0] === binPath / binReal.
+      if (argv0 === binAbs || argv0 === binPath || (binReal && argv0 === binReal)) return true;
+      let argv0Real = null;
+      try {
+        argv0Real = fs.realpathSync(argv0);
+      } catch {
+        // argv[0] не резолвится (процесс с перезаписанным argv)
+      }
+      if (argv0Real && binReal && argv0Real === binReal) return true;
+      // Basename — только если путь процесса не удалось зарезолвить.
+      if (!exe && path.basename(argv0).toLowerCase() === base) return true;
+    }
+  } catch {
+    // /proc недоступен (не Linux) — считаем, что не запущен
+  }
+  return false;
+}
+
+/**
+ * Детекция состояния клиента Lolka X в installDir по подписям patchesPath.
+ * Только чтение: бинарник и patches.json не изменяются.
+ *
+ * @param {string} installDir каталог установки (linux: /opt/lolka-x)
+ * @param {string} patchesPath путь к patches.json (schemaVersion=1)
+ */
+export function detectClient(installDir, patchesPath) {
+  const result = {
+    found: false,
+    binPath: null,
+    version: null,
+    state: 'not_found',
+    matchedCount: 0,
+    totalCount: 0,
+    running: false,
+  };
+
+  // 1) Ищем бинарник.
+  const binPath = findBinPath(installDir);
+  if (!binPath) return result;
+  result.found = true;
+  result.binPath = binPath;
+
+  // 2) Подписи для текущей платформы.
+  let subs = [];
+  try {
+    const doc = JSON.parse(fs.readFileSync(patchesPath, 'utf8'));
+    const platform = process.platform === 'win32' ? 'windows' : 'linux';
+    subs = doc?.platforms?.[platform]?.subs ?? [];
+  } catch {
+    subs = []; // нет patches.json — считаем, что подписей нет
+  }
+  result.totalCount = subs.length;
+
+  // 3) Читаем бинарник один раз.
+  const buf = fs.readFileSync(binPath);
+  result.version = extractVersion(buf);
+  result.running = isRunning(binPath);
+
+  // Пустой или отсутствующий patches.json: подписей нет — состояние не заявляем.
+  if (subs.length === 0) {
+    result.state = 'incompatible';
+    return result;
+  }
+
+  // 4) Сопоставляем подписи со строгой уникальностью на каждый sub:
+  // ровно (nOrig === 1 && nPatched === 0) — clean, либо (nPatched === 1 && nOrig === 0) — patched.
+  // Дублирование (> 1), оба состояния одновременно или отсутствие обеих сигнатур
+  // переводят общий статус в 'incompatible'.
+  let patchedCount = 0;
+  let cleanCount = 0;
+  let ambiguous = false;
+  for (const sub of subs) {
+    const orig = hexToBuf(sub.orig);
+    const patched = hexToBuf(sub.patched);
+    if (!orig || !patched) {
+      ambiguous = true;
+      continue;
+    }
+    const nOrig = countOccurrences(buf, orig);
+    const nPatch = countOccurrences(buf, patched);
+    if (nOrig === 1 && nPatch === 0) cleanCount++;
+    else if (nPatch === 1 && nOrig === 0) patchedCount++;
+    else ambiguous = true;
+  }
+  result.matchedCount = patchedCount;
+
+  if (ambiguous) {
+    result.state = 'incompatible';
+  } else if (patchedCount === subs.length) {
+    result.state = 'patched';
+  } else if (cleanCount === subs.length) {
+    result.state = 'clean';
+  } else {
+    result.state = 'partial';
+  }
+  return result;
+}
