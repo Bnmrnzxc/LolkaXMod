@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   linux:
@@ -48,6 +49,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lolkaxmod-installer-linux
+          retention-days: 1
           path: |
             installer/dist/*.AppImage
             installer/dist/latest-linux.yml
@@ -96,6 +98,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lolkaxmod-installer-windows
+          retention-days: 1
           path: |
             installer/dist/*.exe
             installer/dist/*.exe.blockmap
@@ -160,3 +163,17 @@ jobs:
               --title "LolkaXMod Installer $TAG" \
               --notes-file release-notes.md
           fi
+
+      - name: Prune temporary Actions artifacts
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for id in $(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '.artifacts[].id'); do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" || true
+          done
+          cutoff=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
+          for id in $(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts" --jq ".artifacts[] | select(.expired == false and .created_at < \"${cutoff}\") | .id"); do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" || true
+          done
