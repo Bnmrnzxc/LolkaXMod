@@ -174,22 +174,29 @@ test('одновременное присутствие orig и patched: state=i
 // (сравнение точных путей, ревью B2 #4).
 
 const SLEEP_BIN = '/usr/bin/sleep';
-const runFx = makeInstallDir('runtest');
-fs.copyFileSync(SLEEP_BIN, runFx.bin);
-fs.chmodSync(runFx.bin, 0o755);
+const hasPosixSleep = process.platform === 'linux' && fs.existsSync(SLEEP_BIN);
+const posixSleepSkip = hasPosixSleep ? false : 'требуется Linux /usr/bin/sleep';
 
-const otherDir = path.join(root, 'otherbin');
-fs.mkdirSync(otherDir, { recursive: true });
-const otherBin = path.join(otherDir, 'lolka-x-other');
-fs.copyFileSync(SLEEP_BIN, otherBin);
-fs.chmodSync(otherBin, 0o755);
+let runFx = null;
+let otherBin = null;
+if (hasPosixSleep) {
+  runFx = makeInstallDir('runtest');
+  fs.copyFileSync(SLEEP_BIN, runFx.bin);
+  fs.chmodSync(runFx.bin, 0o755);
+
+  const otherDir = path.join(root, 'otherbin');
+  fs.mkdirSync(otherDir, { recursive: true });
+  otherBin = path.join(otherDir, 'lolka-x-other');
+  fs.copyFileSync(SLEEP_BIN, otherBin);
+  fs.chmodSync(otherBin, 0o755);
+}
 
 let runChild = null;
 test.after(() => {
   if (runChild) runChild.kill();
 });
 
-test('isRunning: процесс с argv[0]=lolka-x распознаётся', async () => {
+test('isRunning: процесс с argv[0]=lolka-x распознаётся', { skip: posixSleepSkip }, async () => {
   const { spawn } = await import('node:child_process');
   // argv[0] процесса = точный путь runFx.bin === binPath детекции.
   runChild = spawn(runFx.bin, ['8'], { stdio: 'ignore' });
@@ -201,7 +208,7 @@ test('isRunning: процесс с argv[0]=lolka-x распознаётся', as
   runChild = null;
 });
 
-test('isRunning: процесс с другим именем argv[0] не считается запущенным клиентом', async () => {
+test('isRunning: процесс с другим именем argv[0] не считается запущенным клиентом', { skip: posixSleepSkip }, async () => {
   const { spawn } = await import('node:child_process');
   // Установка с настоящей чистой копией lolka-x, но запущен процесс
   // с argv[0]=lolka-x-other: basename и exe не совпадают -> running=false.

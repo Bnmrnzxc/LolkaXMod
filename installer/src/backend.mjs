@@ -570,9 +570,10 @@ export function runLaunch(targetDir, opts = {}) {
 
 /** Запуск процесса по умолчанию (detached, без ожидания). */
 function defaultSpawnFn(binPath, args, spawnOpts = {}) {
+  if (process.env.LOLKAX_LAUNCH_DRY_RUN === '1') return null;
   let child;
   try {
-    child = spawn(binPath, args, { detached: true, stdio: 'ignore', ...spawnOpts });
+    child = spawn(binPath, args, { detached: true, stdio: 'ignore', windowsHide: true, ...spawnOpts });
   } catch (err) {
     // ENOEXEC/EACCES/ENOENT прилетают синхронно от uv_spawn (напр. PE на Linux).
     process.stderr.write(`lolkaxmod launch: не удалось запустить ${binPath}: ${err.message}\n`);
@@ -629,5 +630,6 @@ function main() {
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const normPath = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+const isMain = Boolean(process.argv[1]) && normPath(process.argv[1]) === normPath(fileURLToPath(import.meta.url));
 if (isMain) main();

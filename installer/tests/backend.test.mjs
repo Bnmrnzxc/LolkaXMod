@@ -821,7 +821,10 @@ test('runLaunch not_found -> ok:false, код NOT_FOUND, запуск не со�
 
 test('CLI launch на синтетическом PE: clean -> репатч + spawn (exit 0)', () => {
   const fx = makeWinInstall('launch-cli');
-  const { code, json, stderr } = run(['launch', fx.dir, '--system-root', fx.sys], SYNTH_ENV);
+  const { code, json, stderr } = run(['launch', fx.dir, '--system-root', fx.sys], {
+    ...SYNTH_ENV,
+    LOLKAX_LAUNCH_DRY_RUN: '1',
+  });
   assert.equal(code, 0, stderr);
   assert.equal(json.ok, true);
   assert.equal(json.cmd, 'launch');
