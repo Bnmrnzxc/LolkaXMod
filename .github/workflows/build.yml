@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   linux:
-    name: Linux (AppImage + deb)
+    name: Linux (AppImage)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +30,7 @@ jobs:
         working-directory: installer
         run: npm test
 
-      - name: Build Linux distributions (AppImage + deb)
+      - name: Build Linux distribution (AppImage)
         working-directory: installer
         run: npm run dist:linux
 
@@ -42,18 +42,7 @@ jobs:
             test -f "dist/linux-unpacked/resources/$f" || { echo "missing resources/$f"; exit 1; }
           done
           test -f dist/latest-linux.yml || { echo "missing dist/latest-linux.yml"; exit 1; }
-          echo "Linux resources + latest-linux.yml OK"
-
-      - name: Checksums
-        working-directory: installer
-        run: |
-          set -euo pipefail
-          cd dist
-          for f in *.AppImage *.deb; do
-            [ -e "$f" ] || continue
-            sha256sum "$f" > "$f.sha256"
-          done
-          ls -la *.AppImage *.deb *.sha256 latest-linux.yml
+          ls -la dist/*.AppImage dist/latest-linux.yml
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -61,8 +50,6 @@ jobs:
           name: lolkaxmod-installer-linux
           path: |
             installer/dist/*.AppImage
-            installer/dist/*.deb
-            installer/dist/*.sha256
             installer/dist/latest-linux.yml
           if-no-files-found: error
 
@@ -103,20 +90,7 @@ jobs:
           if (-not (Test-Path 'dist/latest.yml')) {
             throw 'missing dist/latest.yml'
           }
-          Write-Host 'Windows resources + latest.yml OK'
-
-      - name: Checksums
-        working-directory: installer
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Set-Location dist
-          Get-ChildItem -Filter '*.exe' | ForEach-Object {
-            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)" | Set-Content -Encoding ascii -NoNewline "$($_.Name).sha256"
-            "`n" | Add-Content -Encoding ascii -NoNewline "$($_.Name).sha256"
-          }
-          Get-ChildItem -Name '*.exe', '*.blockmap', '*.sha256', 'latest.yml'
+          Get-ChildItem -Name 'dist/*.exe', 'dist/*.blockmap', 'dist/latest.yml'
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -125,7 +99,6 @@ jobs:
           path: |
             installer/dist/*.exe
             installer/dist/*.exe.blockmap
-            installer/dist/*.sha256
             installer/dist/latest.yml
           if-no-files-found: error
 
@@ -165,14 +138,21 @@ jobs:
           - автоматически перенакатывает патч после обновлений Lolka X (`pacman`/`apt`-хуки на Linux, лёгкая обёртка ярлыков `--launch` на Windows без прав администратора);
           - проверяет и устанавливает обновления установщика напрямую из GitHub Releases.
 
-          ### Файлы релиза
+          ### Что скачивать
           - **Windows (x64):** `LolkaXMod-Installer-*-Setup.exe`
-          - **Linux (x86-64):** `LolkaXMod-Installer-*-x86_64.AppImage` или `LolkaXMod-Installer-*-x86_64.deb`
-          - Контрольные суммы: `*.sha256`; метаданные автообновления: `latest.yml`, `latest-linux.yml`.
+          - **Linux (x86-64):** `LolkaXMod-Installer-*-x86_64.AppImage`
+
+          Файлы `latest.yml`, `latest-linux.yml` и `*.blockmap` — служебные для встроенного автообновления, вручную их скачивать не нужно.
 
           > На Arch Linux и других системах без `fuse2` запускайте `AppImage` через `APPIMAGE_EXTRACT_AND_RUN=1 ./LolkaXMod-Installer-*.AppImage`.
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
+            while IFS= read -r existing; do
+              [ -n "$existing" ] || continue
+              if [ ! -f "release-assets/$existing" ]; then
+                gh release delete-asset "$TAG" "$existing" --yes
+              fi
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             gh release upload "$TAG" release-assets/* --clobber
             gh release edit "$TAG" --notes-file release-notes.md
           else

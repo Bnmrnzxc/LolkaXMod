@@ -12,7 +12,7 @@
 - `patches.json` — единый файл sigScan-сигнатур (по 5 адрес-независимых подстановок для `linux` и `windows`).
 - `installer/` — графическое приложение **LolkaXMod Installer** (Electron + чистый Node.js backend, резервная копия оригинала с SHA-256, авто-перенакат после обновлений клиента, встроенное самообновление из GitHub Releases).
 - `patch-lolkax.py` — лёгкий CLI-скрипт (читает `patches.json`, сам определяет ELF/PE по magic-байтам), поддерживает применение, `--check` и `--revert`.
-- `.github/workflows/build.yml` — кроссплатформенная сборка артефактов (Windows `NSIS Setup.exe`, Linux `AppImage` и `DEB`, `latest*.yml`, `.sha256`) и автоматическая публикация GitHub Release по тегам `v*`.
+- `.github/workflows/build.yml` — кроссплатформенная сборка артефактов (Windows `NSIS Setup.exe`, Linux `AppImage` и манифесты `latest*.yml`) и автоматическая публикация GitHub Release по тегам `v*`.
 
 ## Установка через LolkaXMod Installer
 
@@ -27,7 +27,7 @@
 ### Linux (x86-64)
 
 1. Закройте клиент **Lolka X**.
-2. Запустите `LolkaXMod Installer` (`AppImage` или установленный `.deb`).
+2. Запустите `LolkaXMod Installer` (`AppImage`).
    - На Arch Linux и других системах без `fuse2` запускайте `AppImage` так:
      ```bash
      APPIMAGE_EXTRACT_AND_RUN=1 ./LolkaXMod-Installer-0.1.0-x86_64.AppImage
@@ -42,7 +42,7 @@
 ## Самообновление установщика
 
 `LolkaXMod Installer` при запуске (и по кнопке проверки в шапке окна) тихо проверяет наличие нового релиза в GitHub Releases (`Bnmrnzxc/LolkaXMod`) без каких-либо токенов в коде:
-- если вышла более новая версия — вверху окна появляется кнопка **«Обновить»** (скачивание с прогрессом, проверка SHA-512 и перезапуск для Windows NSIS и Linux AppImage; для `.deb` / распакованной сборки Linux — ссылка на страницу релиза);
+- если вышла более новая версия — вверху окна появляется кнопка **«Обновить»** (скачивание с прогрессом, проверка SHA-512 и перезапуск для Windows NSIS и Linux AppImage; для распакованной сборки Linux — ссылка на страницу релиза);
 - если нет сети или репозиторий временно закрыт (`Private` / `404`) — проверка тихо пропускается без ошибок в интерфейсе, все функции патчера продолжают работать.
 
 ## Использование CLI (`patch-lolkax.py`)
