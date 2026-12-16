@@ -11,7 +11,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { detectClient, readPeVersion, findBinPath, defaultBinPath } from '../src/detect.mjs';
+import { detectClient, readPeVersion, findBinPath, defaultBinPath, findDefaultWinBinPath, winCandidateDirs } from '../src/detect.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const INSTALLER_DIR = path.resolve(HERE, '..');
@@ -351,6 +351,67 @@ test('detectClient: ручной выбор файла LolkaX.exe (не ката
 
 test('defaultBinPath: linux -> /opt/lolka-x/bin/lolka-x', { skip: process.platform === 'win32' }, () => {
   assert.equal(defaultBinPath(), '/opt/lolka-x/bin/lolka-x');
+});
+
+test('findDefaultWinBinPath: находит %LOCALAPPDATA%\\Programs\\lolka\\LolkaX.exe и не вызывает реестр', () => {
+  const local = path.join(root, 'win-local-default');
+  const lolkaDir = path.join(local, 'Programs', 'lolka');
+  fs.mkdirSync(lolkaDir, { recursive: true });
+  const bin = path.join(lolkaDir, 'LolkaX.exe');
+  fs.writeFileSync(bin, buildMiniPe(allWinIds));
+
+  let regCalled = false;
+  const found = findDefaultWinBinPath({
+    env: { LOCALAPPDATA: local, APPDATA: path.join(root, 'win-roaming-empty') },
+    homedir: root,
+    readRegistry: () => {
+      regCalled = true;
+      return null;
+    },
+  });
+  assert.equal(found, bin);
+  assert.equal(regCalled, false);
+});
+
+test('findDefaultWinBinPath: находит в %APPDATA%\\lolka при пустом LOCALAPPDATA', () => {
+  const local = path.join(root, 'win-local-empty');
+  const roaming = path.join(root, 'win-roaming-hit');
+  const lolkaDir = path.join(roaming, 'lolka');
+  fs.mkdirSync(lolkaDir, { recursive: true });
+  const bin = path.join(lolkaDir, 'LolkaX.exe');
+  fs.writeFileSync(bin, buildMiniPe(allWinIds));
+
+  const found = findDefaultWinBinPath({
+    env: { LOCALAPPDATA: local, APPDATA: roaming },
+    homedir: root,
+    readRegistry: () => null,
+  });
+  assert.equal(found, bin);
+});
+
+test('findDefaultWinBinPath: fallback на InstallLocation из реестра для кастомного пути', () => {
+  const customDir = path.join(root, 'custom-drive-lolka');
+  fs.mkdirSync(customDir, { recursive: true });
+  const bin = path.join(customDir, 'LolkaX.exe');
+  fs.writeFileSync(bin, buildMiniPe(allWinIds));
+
+  const found = findDefaultWinBinPath({
+    env: { LOCALAPPDATA: path.join(root, 'no-local'), APPDATA: path.join(root, 'no-roaming') },
+    homedir: root,
+    readRegistry: () => customDir,
+  });
+  assert.equal(found, bin);
+});
+
+test('findDefaultWinBinPath: если ничего не найдено — fallback Programs/lolka/LolkaX.exe', () => {
+  const local = path.join(root, 'win-none');
+  const found = findDefaultWinBinPath({
+    env: { LOCALAPPDATA: local, APPDATA: path.join(root, 'win-none-roaming') },
+    homedir: root,
+    readRegistry: () => null,
+  });
+  assert.equal(found, path.join(local, 'Programs', 'lolka', 'LolkaX.exe'));
+  assert.equal(winCandidateDirs({ LOCALAPPDATA: local, APPDATA: local }, root)[0], path.join(local, 'Programs', 'lolka'));
 });
 
 test('LOLKAX_WIN_BIN: реальный LolkaX.exe — версия из PE, state=clean, totalCount=5', { skip: winSkipReason }, () => {

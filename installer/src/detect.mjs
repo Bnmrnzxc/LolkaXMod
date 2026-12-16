@@ -14,7 +14,10 @@
 //
 // Facts:
 // - Путь по умолчанию на Linux: /opt/lolka-x (бинарник /opt/lolka-x/bin/lolka-x).
-// - Путь по умолчанию на Windows: %LOCALAPPDATA%\Programs\Lolka X\LolkaX.exe.
+// - Путь по умолчанию на Windows: %LOCALAPPDATA%\Programs\lolka\LolkaX.exe
+//   (фактический каталог из NSIS-установщика LolkaX-*-Setup.exe), плюс
+//   автопоиск по типичным каталогам AppData / Program Files и реестру
+//   InstallLocation (GUID 4e6d01dc-9649-49c3-9ae2-2be9327ff928).
 // - Версия (напр. "2.0.65") хранится внутри бинарника как UTF-16LE-строка и
 //   читается прямо из файла — без зависимости от pacman -Q / dpkg.
 // - На Windows (PE) версия читается из ресурса версии (VS_FIXEDFILEINFO,
@@ -95,11 +98,102 @@ export function extractVersion(buf) {
   return candidates[0].v;
 }
 
-/** Путь к бинарнику по умолчанию: linux /opt/lolka-x/bin/lolka-x, win %LOCALAPPDATA%\Programs\Lolka X\LolkaX.exe. */
+export const WIN_LOLKA_APP_GUID = '4e6d01dc-9649-49c3-9ae2-2be9327ff928';
+
+export const WIN_UNINSTALL_REG_PATHS = [
+  `HKCU:\\Software\\${WIN_LOLKA_APP_GUID}`,
+  `HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${WIN_LOLKA_APP_GUID}`,
+  `HKLM:\\Software\\${WIN_LOLKA_APP_GUID}`,
+  `HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${WIN_LOLKA_APP_GUID}`,
+];
+
+/**
+ * Кандидаты каталогов установки Lolka X на Windows (в порядке приоритета).
+ * Первым идёт фактический дефолт NSIS-установщика (%LOCALAPPDATA%\Programs\lolka),
+ * затем остальные варианты в Local/Roaming AppData и Program Files.
+ */
+export function winCandidateDirs(env = process.env, homedir = os.homedir(), pathMod = path) {
+  const local = env.LOCALAPPDATA || pathMod.join(homedir, 'AppData', 'Local');
+  const roaming = env.APPDATA || pathMod.join(homedir, 'AppData', 'Roaming');
+  const pf = env.ProgramFiles || env.PROGRAMFILES || '';
+  const pf86 = env['ProgramFiles(x86)'] || '';
+  const raw = [
+    pathMod.join(local, 'Programs', 'lolka'),
+    pathMod.join(local, 'Programs', 'Lolka X'),
+    pathMod.join(local, 'Programs', 'LolkaX'),
+    pathMod.join(local, 'lolka'),
+    pathMod.join(local, 'Lolka X'),
+    pathMod.join(local, 'LolkaX'),
+    pathMod.join(roaming, 'lolka'),
+    pathMod.join(roaming, 'Lolka X'),
+    pathMod.join(roaming, 'LolkaX'),
+    ...(pf ? [pathMod.join(pf, 'lolka'), pathMod.join(pf, 'Lolka X'), pathMod.join(pf, 'LolkaX')] : []),
+    ...(pf86 ? [pathMod.join(pf86, 'lolka'), pathMod.join(pf86, 'Lolka X')] : []),
+  ];
+  const seen = new Set();
+  const out = [];
+  for (const d of raw) {
+    const key = d.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(d);
+    }
+  }
+  return out;
+}
+
+/**
+ * Читает InstallLocation Lolka X из реестра Windows (HKCU/HKLM, UTF-8).
+ * Вызывается только если стандартные каталоги winCandidateDirs() пусты.
+ */
+export function readWinRegInstallLocation() {
+  if (process.platform !== 'win32') return null;
+  const script = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    `$paths = @(${WIN_UNINSTALL_REG_PATHS.map((p) => `'${p}'`).join(',')})`,
+    'foreach ($p in $paths) {',
+    '  try {',
+    '    $v = (Get-ItemProperty -Path $p -Name InstallLocation -ErrorAction Stop).InstallLocation',
+    '    if ($v) { Write-Output $v; break }',
+    '  } catch {}',
+    '}',
+  ].join('\n');
+  try {
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      { encoding: 'utf8', windowsHide: true, timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim();
+    return out ? out.split(/\r?\n/)[0].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Автопоиск LolkaX.exe на Windows:
+ * 1) стандартные каталоги AppData / Program Files (мгновенно, без подпроцессов);
+ * 2) InstallLocation из реестра Windows (для нестандартных путей установки);
+ * 3) fallback %LOCALAPPDATA%\Programs\lolka\LolkaX.exe.
+ */
+export function findDefaultWinBinPath({ env = process.env, homedir = os.homedir(), readRegistry = readWinRegInstallLocation } = {}) {
+  const dirs = winCandidateDirs(env, homedir);
+  for (const dir of dirs) {
+    const found = findBinPath(dir);
+    if (found) return found;
+  }
+  const regDir = readRegistry?.();
+  if (regDir) {
+    const found = findBinPath(regDir);
+    if (found) return found;
+  }
+  return path.join(dirs[0], 'LolkaX.exe');
+}
+
+/** Путь к бинарнику по умолчанию: linux /opt/lolka-x/bin/lolka-x, win автопоиск AppData/реестр. */
 export function defaultBinPath() {
   if (process.platform === 'win32') {
-    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    return path.join(base, 'Programs', 'Lolka X', 'LolkaX.exe');
+    return findDefaultWinBinPath();
   }
   return '/opt/lolka-x/bin/lolka-x';
 }
@@ -200,7 +294,7 @@ export function isRunning(binPath) {
   const base = path.basename(binPath).toLowerCase();
   if (process.platform === 'win32') {
     try {
-      const out = execFileSync('tasklist', ['/NH', '/FO', 'CSV'], { encoding: 'utf8' });
+      const out = execFileSync('tasklist', ['/NH', '/FO', 'CSV'], { encoding: 'utf8', windowsHide: true });
       return out.toLowerCase().includes(base);
     } catch {
       return false;
