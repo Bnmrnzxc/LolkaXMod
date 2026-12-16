@@ -30,7 +30,7 @@
 2. Запустите `LolkaXMod Installer` (`AppImage`).
    - На Arch Linux и других системах без `fuse2` запускайте `AppImage` так:
      ```bash
-     APPIMAGE_EXTRACT_AND_RUN=1 ./LolkaXMod-Installer-0.1.0-x86_64.AppImage
+     APPIMAGE_EXTRACT_AND_RUN=1 ./LolkaXMod-Installer-*-x86_64.AppImage
      ```
 3. Нажмите **«Установить / обновить»** и подтвердите запрос прав (`pkexec`).
    - Опция **«Автоматически перенакатывать после обновлений Lolka X»** ставит штатный хук пакетного менеджера:
