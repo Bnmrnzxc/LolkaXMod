@@ -11,7 +11,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { detectClient } from '../src/detect.mjs';
+import { detectClient, readPeVersion, findBinPath, defaultBinPath } from '../src/detect.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const INSTALLER_DIR = path.resolve(HERE, '..');
@@ -217,4 +217,152 @@ test('isRunning: процесс с другим именем argv[0] не счи
   } finally {
     child.kill();
   }
+});
+
+// --- C2a: Windows (PE32+ LolkaX.exe) ---
+// Синтетическая мини-PE фикстура: DOS header + PE header + одна секция
+// .rsrc с VS_FIXEDFILEINFO + хвост с orig-сигнатурами windows- subs.
+// Работает в CI без локальных путей хоста; реальные LolkaX.exe — опционально
+// через LOLKAX_WIN_BIN.
+
+const winSubs = subsDoc.platforms.windows.subs;
+const WIN_BIN_ENV = process.env.LOLKAX_WIN_BIN ?? '';
+const winBinAvailable = Boolean(WIN_BIN_ENV) && fs.existsSync(WIN_BIN_ENV) && fs.existsSync(PATCHES_PATH);
+const winSkipReason = winBinAvailable
+  ? false
+  : 'реальный LolkaX.exe не задан (передайте LOLKAX_WIN_BIN=/path/to/LolkaX.exe)';
+
+/**
+ * Синтетический мини-PE: MZ -> PE header (1 секция, SizeOfOptionalHeader=240)
+ * -> .rsrc (VS_FIXEDFILEINFO) -> хвост с orig-сигнатурами указанных sub'ов.
+ */
+function buildMiniPe(subIds, { major = 2, minor = 0, patch = 68, build = 0 } = {}) {
+  const peOff = 0x80;
+  const sizeOpt = 240;
+  const secOff = peOff + 24 + sizeOpt;
+  const rsrcPtr = secOff + 40;
+
+  // VS_FIXEDFILEINFO: сигнатура 0xFEEF04BD + strucVersion + VersionMS/LS.
+  const ffi = Buffer.alloc(52);
+  ffi.writeUInt32LE(0xfeef04bd, 0); // VS_FIXEDFILEINFO: байты bd 04 ef fe
+  ffi.writeUInt32LE(0x00010000, 4);
+  ffi.writeUInt32LE(((major << 16) | minor) >>> 0, 8);
+  ffi.writeUInt32LE(((patch << 16) | build) >>> 0, 12);
+  const rsrc = Buffer.concat([ffi, Buffer.alloc(48, 0)]);
+
+  const tails = subIds.map((id) => {
+    const sub = winSubs.find((s) => s.id === id);
+    assert.ok(sub, `неизвестный windows id подписи: ${id}`);
+    return Buffer.from(sub.orig, 'hex');
+  });
+  const tail = Buffer.concat(tails);
+
+  const img = Buffer.alloc(rsrcPtr + rsrc.length + tail.length);
+  img.write('MZ', 0);
+  img.writeUInt32LE(peOff, 0x3c);
+  img.write('PE\0\0', peOff);
+  img.writeUInt16LE(0x8664, peOff + 4); // Machine: AMD64
+  img.writeUInt16LE(1, peOff + 6); // NumberOfSections
+  img.writeUInt16LE(sizeOpt, peOff + 20); // SizeOfOptionalHeader
+  img.write('.rsrc\0\0\0', secOff);
+  img.writeUInt32LE(rsrc.length, secOff + 8); // VirtualSize
+  img.writeUInt32LE(0x1000, secOff + 12); // VirtualAddress
+  img.writeUInt32LE(rsrc.length, secOff + 16); // SizeOfRawData
+  img.writeUInt32LE(rsrcPtr, secOff + 20); // PointerToRawData
+  rsrc.copy(img, rsrcPtr);
+  tail.copy(img, rsrcPtr + rsrc.length);
+  return img;
+}
+
+/** Каталог установки с LolkaX.exe (синтетический PE + заданные sub'ы). */
+function makeWinInstallDir(name, subIds, opts) {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const bin = path.join(dir, 'LolkaX.exe');
+  fs.writeFileSync(bin, buildMiniPe(subIds, opts));
+  return { dir, bin };
+}
+
+const allWinIds = winSubs.map((s) => s.id);
+
+test('readPeVersion: синтетическая мини-PE -> "2.0.68"', () => {
+  const fx = makeWinInstallDir('pever', []);
+  assert.equal(readPeVersion(fx.bin), '2.0.68');
+});
+
+test('readPeVersion: build != 0 -> "1.2.3.4"', () => {
+  const fx = makeWinInstallDir('pever4', [], { major: 1, minor: 2, patch: 3, build: 4 });
+  assert.equal(readPeVersion(fx.bin), '1.2.3.4');
+});
+
+test('readPeVersion: не-PE файл -> null', () => {
+  const fx = makeInstallDir('notpe');
+  fs.writeFileSync(fx.bin, Buffer.alloc(4096, 0x41));
+  assert.equal(readPeVersion(fx.bin), null);
+});
+
+test('detectClient: синтетический LolkaX.exe (чистый): state=clean, version=2.0.68, totalCount=5', () => {
+  const fx = makeWinInstallDir('winclean', allWinIds);
+  const r = detectClient(fx.dir, PATCHES_PATH);
+  assert.equal(r.found, true);
+  assert.equal(r.binPath, fx.bin);
+  assert.equal(r.version, '2.0.68');
+  assert.equal(r.state, 'clean');
+  assert.equal(r.matchedCount, 0);
+  assert.equal(r.totalCount, 5);
+  assert.equal(r.running, false);
+});
+
+test('detectClient: синтетический пропатченный LolkaX.exe: state=patched, matched=5', () => {
+  const fx = makeWinInstallDir('winpatched', allWinIds);
+  // Применяем все 5 patched-сигнатур на месте orig (как patch-lolkax.py).
+  // В обратном порядке хвоста: tier-0x234 длиннее orig на 2 байта и затирал бы
+  // начало следующей sig, если патчить по порядку.
+  const buf = fs.readFileSync(fx.bin);
+  for (const sub of [...winSubs].reverse()) {
+    const idx = buf.indexOf(Buffer.from(sub.orig, 'hex'));
+    assert.notEqual(idx, -1, `orig не найден: ${sub.id}`);
+    Buffer.from(sub.patched, 'hex').copy(buf, idx);
+  }
+  fs.writeFileSync(fx.bin, buf);
+  const r = detectClient(fx.dir, PATCHES_PATH);
+  assert.equal(r.state, 'patched');
+  assert.equal(r.matchedCount, 5);
+  assert.equal(r.totalCount, 5);
+  assert.equal(r.version, '2.0.68', 'патчи не затрагивают ресурс версии');
+});
+
+test('detectClient: ручной выбор файла LolkaX.exe (не каталога) на любой ОС', () => {
+  const fx = makeWinInstallDir('winfile', allWinIds);
+  assert.equal(findBinPath(fx.bin), fx.bin);
+  const r = detectClient(fx.bin, PATCHES_PATH);
+  assert.equal(r.found, true);
+  assert.equal(r.binPath, fx.bin);
+  assert.equal(r.state, 'clean');
+  assert.equal(r.version, '2.0.68');
+});
+
+test('defaultBinPath: linux -> /opt/lolka-x/bin/lolka-x', { skip: process.platform === 'win32' }, () => {
+  assert.equal(defaultBinPath(), '/opt/lolka-x/bin/lolka-x');
+});
+
+test('LOLKAX_WIN_BIN: реальный LolkaX.exe — версия из PE, state=clean, totalCount=5', { skip: winSkipReason }, () => {
+  const dir = path.join(root, 'winreal');
+  fs.mkdirSync(dir, { recursive: true });
+  const bin = path.join(dir, 'LolkaX.exe');
+  fs.copyFileSync(WIN_BIN_ENV, bin);
+
+  const r = detectClient(dir, PATCHES_PATH);
+  assert.equal(r.found, true);
+  assert.equal(r.binPath, bin);
+  assert.equal(r.totalCount, 5);
+  assert.equal(r.state, 'clean', 'чистый бинарник: все 5 подписей в orig-состоянии');
+  assert.equal(r.matchedCount, 0);
+
+  // Версия сверяется с ожидаемой по пути (2.0.68 / 2.0.49) и с readPeVersion.
+  const peVer = readPeVersion(bin);
+  assert.equal(r.version, peVer);
+  assert.match(r.version ?? '', /^\d+\.\d+\.\d+$/);
+  if (WIN_BIN_ENV.includes('extracted-2.0.68')) assert.equal(r.version, '2.0.68');
+  else if (WIN_BIN_ENV.includes('/extracted/')) assert.equal(r.version, '2.0.49');
 });

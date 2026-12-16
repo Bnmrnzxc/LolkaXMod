@@ -16,8 +16,22 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { detectClient } from '../src/detect.mjs';
+import { runLaunch } from '../src/backend.mjs';
 import { buildPkexecArgv, runBackend } from '../src/pkexec.mjs';
-import { pacmanHookPath, aptConfPath, applyPyPath, libPatchesPath, libDir } from '../src/hooks.mjs';
+import {
+  pacmanHookPath,
+  aptConfPath,
+  applyPyPath,
+  libPatchesPath,
+  libDir,
+  winShortcutStatePath,
+  winLaunchArguments,
+  findWinShortcuts,
+  defaultWinShortcutDirs,
+  repatchWinShortcuts,
+  restoreWinShortcuts,
+  WIN_PS_SCRIPT,
+} from '../src/hooks.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const INSTALLER_DIR = path.resolve(HERE, '..');
@@ -64,8 +78,11 @@ function makeInstall(name) {
 }
 
 /** Запуск backend.mjs текущим node; возвращает { code, json, stderr, stdout }. */
-function run(args) {
-  const r = spawnSync(process.execPath, [BACKEND, ...args], { encoding: 'utf8' });
+function run(args, env = {}) {
+  const r = spawnSync(process.execPath, [BACKEND, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+  });
   const line = r.stdout.trim().split('\n').filter(Boolean).pop();
   let json = null;
   try {
@@ -401,4 +418,479 @@ test('ELECTRON_RUN_AS_NODE=1: backend.mjs status работает под бин�
   assert.equal(json.cmd, 'status');
   assert.equal(json.found, true);
   assert.equal(json.state, 'clean');
+});
+
+// ==============================================================================
+// C2b: Windows PE (LolkaX.exe) — платформо-детект, ярлыки, runLaunch
+// ==============================================================================
+
+const WIN_BIN = process.env.LOLKAX_WIN_BIN ?? '';
+const winBinAvailable = Boolean(WIN_BIN) && fs.existsSync(WIN_BIN);
+const winSkipReason = winBinAvailable
+  ? false
+  : 'реальный LolkaX.exe не задан (передайте LOLKAX_WIN_BIN=/path/to/LolkaX.exe)';
+const winSubIds = subsDoc.platforms.windows?.subs?.map((s) => s.id) ?? [];
+
+/**
+ * Синтетический PE32+ фикстур: MZ + e_lfanew=0x100 + 'PE\0\0', тело залито
+ * 0x43 ('C'). Две win-сигнатуры встроены по смещениям 0x400/0x600:
+ *   sub1: orig 90 90 90 90 -> patched B0 01 90 90
+ *   sub2: orig 91 91 91 91 -> patched B2 02 91 91
+ * Уникальность гарантирована залитым телом (0x43 нигде не 0x90/0x91).
+ */
+function makeSyntheticPEBuf() {
+  const size = 0x2000;
+  const buf = Buffer.alloc(size, 0x43);
+  buf.write('MZ', 0, 'ascii');
+  buf.writeUInt32LE(0x100, 0x3c);
+  buf.write('PE\0\0', 0x100, 'ascii');
+  // Побайтово (buf.write(string) по умолчанию кодирует UTF-8!).
+  Buffer.from('90909090', 'hex').copy(buf, 0x400);
+  Buffer.from('91919191', 'hex').copy(buf, 0x600);
+  return buf;
+}
+
+const SYNTH_PATCHES = {
+  schemaVersion: 1,
+  platforms: {
+    windows: {
+      subs: [
+        { id: 'win-syn-1', offset: 0, orig: '90909090', patched: 'b0019090' },
+        { id: 'win-syn-2', offset: 0, orig: '91919191', patched: 'b2029191' },
+      ],
+    },
+  },
+};
+const synthPatchesPath = path.join(root, 'synth-patches.json');
+fs.writeFileSync(synthPatchesPath, `${JSON.stringify(SYNTH_PATCHES, null, 2)}\n`);
+const SYNTH_ENV = { LOLKAX_PATCHES: synthPatchesPath };
+
+/** Установка-фикстур с синтетическим LolkaX.exe (PE) в своём system-root. */
+function makeWinInstall(name) {
+  const sys = makeSysroot(name);
+  const dir = path.join(sys, 'Programs', 'Lolka X');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const d of [sys, path.join(sys, 'Programs'), dir]) fs.chmodSync(d, 0o755);
+  const bin = path.join(dir, 'LolkaX.exe');
+  fs.writeFileSync(bin, makeSyntheticPEBuf());
+  fs.chmodSync(bin, 0o755);
+  return { dir, bin, sys };
+}
+
+// --- платформо-детект и полный цикл на синтетическом PE -----------------------
+
+test('status синтетического PE: platform=windows, clean, без бэкапа', () => {
+  const fx = makeWinInstall('win-status');
+  const { code, json } = run(['status', fx.dir, '--system-root', fx.sys], SYNTH_ENV);
+  assert.equal(code, 0);
+  assert.equal(json.ok, true);
+  assert.equal(json.platform, 'windows');
+  assert.equal(json.found, true);
+  assert.equal(json.state, 'clean');
+  assert.equal(json.backupExists, false);
+  assert.equal(json.autoRepatchInstalled, false);
+});
+
+test('полный цикл на синтетическом PE: install -> идемпотентный install -> uninstall -> restore', () => {
+  const fx = makeWinInstall('win-cycle');
+  const origBuf = fs.readFileSync(fx.bin);
+  const origSha = crypto.createHash('sha256').update(origBuf).digest('hex');
+
+  // install --auto-repatch (дефолт): win-подписи применены, бэкап создан,
+  // JSON-состояние ярлыков записано (на Linux ярлыков не найдено — 0).
+  const r1 = run(['install', fx.dir, '--system-root', fx.sys], SYNTH_ENV);
+  assert.equal(r1.code, 0, r1.stderr);
+  assert.equal(r1.json.platform, 'windows');
+  assert.deepEqual(r1.json.applied, ['win-syn-1', 'win-syn-2']);
+  assert.deepEqual(r1.json.already, []);
+  assert.equal(r1.json.backupCreated, true);
+  assert.equal(r1.json.state, 'patched');
+  assert.equal(r1.json.autoRepatch.platform, 'windows');
+  assert.equal(r1.json.autoRepatch.shortcuts, 0);
+  const statePath = winShortcutStatePath(fx.bin);
+  assert.ok(fs.existsSync(statePath), 'JSON-состояние ярлыков создано');
+  const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(state.binPath, fx.bin);
+  assert.equal(state.lolkaDir, fx.dir);
+  assert.deepEqual(state.shortcuts, []);
+
+  // Бинарник пропатчен побайтово.
+  const patched = fs.readFileSync(fx.bin);
+  assert.ok(patched.includes(Buffer.from('b0019090', 'hex')), 'сигнатура 1 применена');
+  assert.ok(patched.includes(Buffer.from('b2029191', 'hex')), 'сигнатура 2 применена');
+
+  // Повторный install идемпотентен, бэкап не перезаписан.
+  const bakBefore = fs.readFileSync(fx.bin + '.lolkaxmod.orig');
+  const r2 = run(['install', fx.dir, '--system-root', fx.sys], SYNTH_ENV);
+  assert.equal(r2.code, 0, r2.stderr);
+  assert.deepEqual(r2.json.applied, []);
+  assert.deepEqual(r2.json.already, ['win-syn-1', 'win-syn-2']);
+  assert.equal(r2.json.backupCreated, false);
+  assert.ok(fs.readFileSync(fx.bin + '.lolkaxmod.orig').equals(bakBefore));
+
+  // status отражает patched + autoRepatchInstalled.
+  const st = run(['status', fx.dir, '--system-root', fx.sys], SYNTH_ENV);
+  assert.equal(st.json.state, 'patched');
+  assert.equal(st.json.backupExists, true);
+  assert.equal(st.json.autoRepatchInstalled, true);
+
+  // uninstall: откат побайтово, состояние ярлыков удалено.
+  const r3 = run(['uninstall', fx.dir, '--system-root', fx.sys], SYNTH_ENV);
+  assert.equal(r3.code, 0, r3.stderr);
+  assert.deepEqual(r3.json.reverted, ['win-syn-1', 'win-syn-2']);
+  assert.equal(r3.json.platform, 'windows');
+  assert.ok(fs.readFileSync(fx.bin).equals(origBuf), 'uninstall вернул оригинальный PE');
+  assert.equal(fs.existsSync(statePath), false, 'состояние ярлыков удалено');
+  assert.equal(detectClient(fx.dir, synthPatchesPath).state, 'clean');
+
+  // Повторный install (бэкап уже есть) + restore по SHA-256.
+  const r4 = run(['install', fx.dir, '--system-root', fx.sys], SYNTH_ENV);
+  assert.equal(r4.code, 0, r4.stderr);
+  assert.equal(r4.json.backupCreated, false, 'бэкап не перезаписан');
+  const r5 = run(['restore', fx.dir, '--system-root', fx.sys], SYNTH_ENV);
+  assert.equal(r5.code, 0, r5.stderr);
+  assert.equal(r5.json.sha256, origSha);
+  assert.ok(fs.readFileSync(fx.bin).equals(origBuf), 'restore вернул оригинальный PE');
+});
+
+// --- Windows-ярлыки (моки, проверяемые на Linux) ------------------------------
+
+/** Мок WScript.Shell: in-memory хранилище свойств .lnk + журнал вызовов. */
+function makeShortcutMock(initial) {
+  const store = { ...initial };
+  const calls = [];
+  const runner = (spec) => {
+    calls.push(spec);
+    if (spec.action === 'read') return { ...store[spec.lnkPath] };
+    store[spec.lnkPath] = {
+      targetPath: spec.targetPath,
+      arguments: spec.arguments,
+      workingDirectory: spec.workingDirectory,
+      iconLocation: spec.iconLocation,
+    };
+    return { ok: true };
+  };
+  return { store, calls, runner };
+}
+
+test('win-ярлыки: repatch переключает .lnk на обёртку --launch, restore возвращает исходные свойства', () => {
+  const base = path.join(root, 'win-lnk');
+  const desk = path.join(base, 'Desktop');
+  const menu = path.join(base, 'AppData', 'Roaming', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Lolka X');
+  fs.mkdirSync(desk, { recursive: true });
+  fs.mkdirSync(menu, { recursive: true });
+  const lnk1 = path.join(desk, 'Lolka X.lnk');
+  const lnk2 = path.join(menu, 'lolka x.lnk'); // поиск .lnk без учёта регистра
+  fs.writeFileSync(lnk1, Buffer.alloc(8));
+  fs.writeFileSync(lnk2, Buffer.alloc(8));
+
+  const appDir = path.join(base, 'app');
+  fs.mkdirSync(appDir, { recursive: true });
+  const binPath = path.join(appDir, 'LolkaX.exe');
+  fs.writeFileSync(binPath, makeSyntheticPEBuf());
+
+  const origProps1 = {
+    targetPath: 'C:\\Games\\Lolka X\\LolkaX.exe',
+    arguments: '',
+    workingDirectory: 'C:\\Games\\Lolka X',
+    iconLocation: 'C:\\Games\\Lolka X\\LolkaX.exe,0',
+  };
+  const origProps2 = {
+    targetPath: 'C:\\Games\\Lolka X\\LolkaX.exe',
+    arguments: '-verbose',
+    workingDirectory: '',
+    iconLocation: '',
+  };
+  const mock = makeShortcutMock({ [lnk1]: origProps1, [lnk2]: origProps2 });
+
+  // Поиск находит оба ярлыка (включая вложенный каталог и другой регистр).
+  const found = findWinShortcuts([desk, menu]);
+  assert.deepEqual(found.sort(), [lnk1, lnk2].sort());
+
+  const installerExe = 'C:\\Program Files\\LolkaXMod\\LolkaXMod.exe';
+  const rep = repatchWinShortcuts({
+    binPath,
+    lolkaDir: appDir,
+    installerExe,
+    dirs: [desk, menu],
+    runner: mock.runner,
+  });
+  assert.equal(rep.shortcuts, 2);
+  assert.ok(fs.existsSync(rep.statePath));
+
+  // Состояние сохраняет исходные свойства.
+  const state = JSON.parse(fs.readFileSync(rep.statePath, 'utf8'));
+  assert.equal(state.binPath, binPath);
+  assert.equal(state.installerExe, installerExe);
+  assert.equal(state.shortcuts.length, 2);
+  const byPath = Object.fromEntries(state.shortcuts.map((s) => [s.path, s]));
+  assert.equal(byPath[lnk1].targetPath, origProps1.targetPath);
+  assert.equal(byPath[lnk1].workingDirectory, origProps1.workingDirectory);
+  assert.equal(byPath[lnk2].arguments, origProps2.arguments);
+
+  // Ярлыки переключены на обёртку.
+  const expectArgs = winLaunchArguments(appDir);
+  assert.equal(expectArgs, `--launch "${appDir}"`);
+  assert.equal(mock.store[lnk1].targetPath, installerExe);
+  assert.equal(mock.store[lnk1].arguments, expectArgs);
+  // Непустой оригинальный WorkingDirectory сохраняется (не подменяется на lolkaDir).
+  assert.equal(mock.store[lnk1].workingDirectory, origProps1.workingDirectory);
+  assert.equal(mock.store[lnk1].iconLocation, origProps1.iconLocation);
+  assert.equal(mock.store[lnk2].targetPath, installerExe);
+  assert.equal(mock.store[lnk2].workingDirectory, appDir, 'пустой WorkingDirectory заменён на lolkaDir');
+
+  // restore: исходные свойства восстановлены, состояние удалено.
+  const res = restoreWinShortcuts({ binPath, runner: mock.runner });
+  assert.equal(res.restored, 2);
+  assert.equal(fs.existsSync(res.statePath), false, 'файл состояния удалён');
+  assert.deepEqual(mock.store[lnk1], origProps1);
+  assert.deepEqual(mock.store[lnk2], origProps2);
+});
+
+test('win-ярлыки: restore без состояния — no-op; defaultWinShortcutDirs на не-win32 пуста', () => {
+  const binPath = path.join(root, 'win-lnk-nostate', 'LolkaX.exe');
+  fs.mkdirSync(path.dirname(binPath), { recursive: true });
+  fs.writeFileSync(binPath, makeSyntheticPEBuf());
+  const res = restoreWinShortcuts({ binPath, runner: () => ({ ok: true }) });
+  assert.equal(res.restored, 0);
+  if (process.platform !== 'win32') {
+    assert.deepEqual(defaultWinShortcutDirs(), []);
+  } else {
+    const dirs = defaultWinShortcutDirs();
+    assert.ok(dirs.some((d) => d.toLowerCase().includes('desktop')));
+    assert.ok(dirs.some((d) => d.toLowerCase().includes('start menu')));
+  }
+});
+
+test('win-ярлыки: повторный repatchWinShortcuts идемпотентен — оригиналы не затираются', () => {
+  const base = path.join(root, 'win-lnk-idem');
+  const desk = path.join(base, 'Desktop');
+  fs.mkdirSync(desk, { recursive: true });
+  const lnk = path.join(desk, 'Lolka X.lnk');
+  fs.writeFileSync(lnk, Buffer.alloc(8));
+  const appDir = path.join(base, 'app');
+  fs.mkdirSync(appDir, { recursive: true });
+  const binPath = path.join(appDir, 'LolkaX.exe');
+  fs.writeFileSync(binPath, makeSyntheticPEBuf());
+
+  const installerExe = 'C:\\Program Files\\LolkaXMod\\LolkaXMod.exe';
+  const origTarget = 'C:\\Games\\Lolka X\\LolkaX.exe';
+  const mock = makeShortcutMock({
+    [lnk]: {
+      targetPath: origTarget,
+      arguments: '',
+      workingDirectory: 'C:\\Games\\Lolka X',
+      iconLocation: '',
+    },
+  });
+
+  // Первый repatch: ярлык переключён на обёртку, оригинал сохранён.
+  const rep1 = repatchWinShortcuts({ binPath, lolkaDir: appDir, installerExe, dirs: [desk], runner: mock.runner });
+  assert.equal(rep1.shortcuts, 1);
+  assert.equal(mock.store[lnk].targetPath, installerExe);
+
+  // Повторный repatch (эмуляция повторного install): в JSON-состоянии
+  // оригинальный TargetPath = LolkaX.exe НЕ затирается installerExe,
+  // хотя сам ярлык уже стоит на обёртке.
+  const rep2 = repatchWinShortcuts({ binPath, lolkaDir: appDir, installerExe, dirs: [desk], runner: mock.runner });
+  assert.equal(rep2.shortcuts, 1);
+  const state = JSON.parse(fs.readFileSync(rep2.statePath, 'utf8'));
+  assert.equal(state.shortcuts[0].targetPath, origTarget, 'оригинальный TargetPath не затёрт');
+  assert.equal(state.shortcuts[0].arguments, '');
+  assert.equal(state.shortcuts[0].workingDirectory, 'C:\\Games\\Lolka X');
+
+  // Ярлык уже на обёртке, но состояние потеряно: installerExe/--launch
+  // в оригиналы не сохраняются — пишутся пустые (restore очистит аргументы).
+  const base2 = path.join(root, 'win-lnk-idem2');
+  const desk2 = path.join(base2, 'Desktop');
+  fs.mkdirSync(desk2, { recursive: true });
+  const lnk2 = path.join(desk2, 'Lolka X.lnk');
+  fs.writeFileSync(lnk2, Buffer.alloc(8));
+  const appDir2 = path.join(base2, 'app');
+  fs.mkdirSync(appDir2, { recursive: true });
+  const binPath2 = path.join(appDir2, 'LolkaX.exe');
+  fs.writeFileSync(binPath2, makeSyntheticPEBuf());
+  const mock2 = makeShortcutMock({
+    [lnk2]: {
+      targetPath: installerExe,
+      arguments: `--launch "${appDir2}"`,
+      workingDirectory: appDir2,
+      iconLocation: '',
+    },
+  });
+  const rep3 = repatchWinShortcuts({ binPath: binPath2, lolkaDir: appDir2, installerExe, dirs: [desk2], runner: mock2.runner });
+  const state3 = JSON.parse(fs.readFileSync(rep3.statePath, 'utf8'));
+  assert.equal(state3.shortcuts[0].targetPath, '', 'уже переключённый ярлык не сохраняется как оригинал');
+  assert.equal(state3.shortcuts[0].arguments, '');
+
+  // restore возвращает исходный LolkaX.exe и пустые arguments (очистка --launch).
+  const res = restoreWinShortcuts({ binPath, runner: mock.runner });
+  assert.equal(res.restored, 1);
+  assert.equal(mock.store[lnk].targetPath, origTarget);
+  assert.equal(mock.store[lnk].arguments, '');
+});
+
+test('WIN_PS_SCRIPT: реальные \\n, без param(...), параметры через $env:LOLKAX_SC_*, Arguments безусловно', () => {
+  // Склеен реальными перевод строки, а не literal backtick-n.
+  assert.ok(WIN_PS_SCRIPT.includes('\n'), 'скрипт склеен через \\n');
+  assert.ok(!WIN_PS_SCRIPT.includes('`n'), 'в скрипте нет literal "`n"');
+  // Без позиционных param(...) — все 6 значений через env.
+  assert.ok(!WIN_PS_SCRIPT.includes('param('), 'нет param(...)');
+  for (const v of ['LOLKAX_SC_ACTION', 'LOLKAX_SC_LNK', 'LOLKAX_SC_TARGET', 'LOLKAX_SC_ARGS', 'LOLKAX_SC_WORKDIR', 'LOLKAX_SC_ICON']) {
+    assert.ok(WIN_PS_SCRIPT.includes(`$env:${v}`), `скрипт использует $env:${v}`);
+  }
+  // $s.Arguments присваивается безусловно (без if): restore с "" очищает --launch.
+  assert.ok(WIN_PS_SCRIPT.includes('$s.Arguments = $env:LOLKAX_SC_ARGS'));
+  assert.ok(!/if\s*\(\$env:LOLKAX_SC_ARGS\)/.test(WIN_PS_SCRIPT), 'Arguments — без обёртки if');
+});
+
+// --- runLaunch: все сценарии (инжекция spawnFn) --------------------------------
+
+test('runLaunch clean -> тихий авто-перенакат и запуск LolkaX.exe', () => {
+  const fx = makeWinInstall('launch-clean');
+  const spawned = [];
+  const spawnFn = (bin, args, opts) => spawned.push({ bin, args, opts });
+  const res = runLaunch(fx.dir, { patchesPath: synthPatchesPath, systemRoot: fx.sys, spawnFn });
+  assert.equal(res.ok, true);
+  assert.equal(res.cmd, 'launch');
+  assert.equal(res.binPath, fx.bin);
+  assert.equal(res.state, 'clean');
+  assert.equal(res.repatched, true);
+  assert.equal(res.spawned, true);
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].bin, fx.bin);
+  assert.equal(spawned[0].opts.cwd, fx.dir);
+  // После launch бинарник пропатчен.
+  assert.ok(fs.readFileSync(fx.bin).includes(Buffer.from('b0019090', 'hex')));
+});
+
+test('runLaunch patched -> прямой запуск без перепатча', () => {
+  const fx = makeWinInstall('launch-patched');
+  const first = runLaunch(fx.dir, { patchesPath: synthPatchesPath, systemRoot: fx.sys, spawnFn: () => {} });
+  assert.equal(first.repatched, true);
+  const spawned = [];
+  const res = runLaunch(fx.dir, {
+    patchesPath: synthPatchesPath,
+    systemRoot: fx.sys,
+    spawnFn: (bin) => spawned.push(bin),
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.state, 'patched');
+  assert.equal(res.repatched, false);
+  assert.equal(res.spawned, true);
+  assert.deepEqual(spawned, [fx.bin]);
+});
+
+test('runLaunch incompatible -> понятное сообщение и всё равно запуск обычного LolkaX.exe', () => {
+  const fx = makeWinInstall('launch-incompat');
+  // Подписи, которых нет в бинарнике -> detectClient: incompatible.
+  const badPatches = path.join(root, 'bad-patches.json');
+  fs.writeFileSync(
+    badPatches,
+    JSON.stringify({
+      schemaVersion: 1,
+      platforms: { windows: { subs: [{ id: 'dead', offset: 0, orig: 'deadbeef', patched: 'cafebabe' }] } },
+    }),
+  );
+  const logs = [];
+  const spawned = [];
+  const res = runLaunch(fx.dir, {
+    patchesPath: badPatches,
+    spawnFn: (bin) => spawned.push(bin),
+    log: (m) => logs.push(m),
+  });
+  assert.equal(res.ok, true, 'клиент не должен ломаться');
+  assert.equal(res.state, 'incompatible');
+  assert.equal(res.repatched, false);
+  assert.equal(res.spawned, true);
+  assert.deepEqual(spawned, [fx.bin]);
+  assert.ok(logs.some((m) => /несовместим/i.test(m)), `в логе нет сообщения о несовместимости: ${logs}`);
+  // Бинарник не тронут.
+  assert.ok(fs.readFileSync(fx.bin).includes(Buffer.from('90909090', 'hex')));
+});
+
+test('runLaunch not_found -> ok:false, код NOT_FOUND, запуск не состоялся', () => {
+  const dir = path.join(root, 'launch-empty');
+  fs.mkdirSync(dir, { recursive: true });
+  const res = runLaunch(dir, { patchesPath: synthPatchesPath, spawnFn: () => {} });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'NOT_FOUND');
+  assert.equal(res.spawned, false);
+  assert.match(res.message, /не найден/i);
+});
+
+test('CLI launch на синтетическом PE: clean -> репатч + spawn (exit 0)', () => {
+  const fx = makeWinInstall('launch-cli');
+  const { code, json, stderr } = run(['launch', fx.dir, '--system-root', fx.sys], SYNTH_ENV);
+  assert.equal(code, 0, stderr);
+  assert.equal(json.ok, true);
+  assert.equal(json.cmd, 'launch');
+  assert.equal(json.state, 'clean');
+  assert.equal(json.repatched, true);
+  assert.equal(json.spawned, true);
+  assert.ok(fs.readFileSync(fx.bin).includes(Buffer.from('b0019090', 'hex')));
+});
+
+// --- полный цикл на реальном LolkaX.exe (опционально, LOLKAX_WIN_BIN) ---------
+
+test('полный цикл на реальном LolkaX.exe: install -> idempotent -> uninstall -> restore -> launch', { skip: winSkipReason }, () => {
+  const sys = makeSysroot('win-real');
+  const dir = path.join(sys, 'Programs', 'Lolka X');
+  fs.mkdirSync(dir, { recursive: true });
+  // Работаем на временной копии — оригинал в lolka-x-win/ не трогаем.
+  const bin = path.join(dir, 'LolkaX.exe');
+  fs.copyFileSync(WIN_BIN, bin);
+  fs.chmodSync(bin, 0o755);
+  const origBuf = fs.readFileSync(bin);
+  const origSha = crypto.createHash('sha256').update(origBuf).digest('hex');
+
+  // status: PE-клиент найден, clean, platform windows.
+  const st0 = run(['status', dir, '--system-root', sys]);
+  assert.equal(st0.code, 0, st0.stderr);
+  assert.equal(st0.json.platform, 'windows');
+  assert.equal(st0.json.found, true);
+  assert.equal(st0.json.state, 'clean');
+  assert.match(st0.json.version ?? '', /^\d+\.\d+\.\d+/);
+
+  // install --auto-repatch (дефолт): все win-подписи применены.
+  const r1 = run(['install', dir, '--system-root', sys]);
+  assert.equal(r1.code, 0, r1.stderr);
+  assert.deepEqual(r1.json.applied, winSubIds);
+  assert.equal(r1.json.backupCreated, true);
+  assert.equal(r1.json.state, 'patched');
+  assert.ok(fs.existsSync(winShortcutStatePath(bin)));
+
+  // Идемпотентность.
+  const r2 = run(['install', dir, '--system-root', sys]);
+  assert.equal(r2.code, 0, r2.stderr);
+  assert.deepEqual(r2.json.applied, []);
+  assert.equal(r2.json.backupCreated, false);
+
+  // status: patched.
+  const st1 = run(['status', dir, '--system-root', sys]);
+  assert.equal(st1.json.state, 'patched');
+  assert.equal(st1.json.backupExists, true);
+
+  // uninstall: откат побайтово к оригиналу.
+  const r3 = run(['uninstall', dir, '--system-root', sys]);
+  assert.equal(r3.code, 0, r3.stderr);
+  assert.deepEqual(r3.json.reverted, winSubIds);
+  assert.ok(fs.readFileSync(bin).equals(origBuf), 'uninstall вернул оригинальный LolkaX.exe');
+  assert.equal(fs.existsSync(winShortcutStatePath(bin)), false);
+
+  // install снова + restore по SHA-256.
+  const r4 = run(['install', dir, '--system-root', sys]);
+  assert.equal(r4.code, 0, r4.stderr);
+  assert.equal(r4.json.backupCreated, false, 'бэкап — нетронутый оригинал');
+  const r5 = run(['restore', dir, '--system-root', sys]);
+  assert.equal(r5.code, 0, r5.stderr);
+  assert.equal(r5.json.sha256, origSha);
+  assert.ok(fs.readFileSync(bin).equals(origBuf), 'restore вернул оригинальный LolkaX.exe');
+
+  // launch: clean -> тихий репатч + spawn.
+  const r6 = run(['launch', dir, '--system-root', sys]);
+  assert.equal(r6.code, 0, r6.stderr);
+  assert.equal(r6.json.ok, true);
+  assert.equal(r6.json.repatched, true);
+  assert.equal(r6.json.spawned, true);
 });

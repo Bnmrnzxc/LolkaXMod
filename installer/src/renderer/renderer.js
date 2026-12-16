@@ -18,11 +18,17 @@ const els = {
   shortStatus: document.getElementById('short-status'),
   details: document.getElementById('details'),
   targetDir: document.getElementById('target-dir'),
+  checkUpdate: document.getElementById('check-update-btn'),
+  updateBanner: document.getElementById('update-banner'),
+  updateText: document.getElementById('update-text'),
+  updateAction: document.getElementById('update-action-btn'),
+  updateDismiss: document.getElementById('update-dismiss-btn'),
 };
 
 let busy = false;
 let lastStatus = null;
 let lastDetails = '';
+let lastUpdaterState = null;
 
 function setDetails(text) {
   lastDetails = text;
@@ -129,6 +135,65 @@ els.autoRepatch.addEventListener('change', () => {
   if (lastStatus) renderStatus(lastStatus);
 });
 
+function renderUpdater(state) {
+  lastUpdaterState = state;
+  if (!els.updateBanner || !state || state.status === 'idle') {
+    if (els.updateBanner) els.updateBanner.hidden = true;
+    if (els.checkUpdate) els.checkUpdate.disabled = false;
+    return;
+  }
+  els.updateBanner.hidden = false;
+  els.updateBanner.classList.toggle('neutral', state.status === 'checking' || state.status === 'up-to-date' || state.status === 'unavailable');
+  els.updateBanner.classList.toggle('error', state.status === 'error');
+  els.updateText.textContent = state.message || '';
+
+  const showAction = state.status === 'available' || state.status === 'downloaded';
+  els.updateAction.hidden = !showAction;
+  els.updateAction.disabled = false;
+  if (state.status === 'available') {
+    els.updateAction.textContent = state.canAutoInstall ? 'Обновить' : 'Открыть релиз';
+  } else if (state.status === 'downloaded') {
+    els.updateAction.textContent = 'Перезапустить';
+  }
+
+  const dismissible = state.status === 'up-to-date' || state.status === 'unavailable' || state.status === 'error';
+  els.updateDismiss.hidden = !dismissible;
+  if (els.checkUpdate) {
+    els.checkUpdate.disabled = state.status === 'checking' || state.status === 'downloading';
+  }
+}
+
+if (els.checkUpdate) {
+  els.checkUpdate.addEventListener('click', async () => {
+    if (!api?.updater?.check) return;
+    try {
+      const next = await api.updater.check({ silent: false });
+      renderUpdater(next);
+    } catch {
+      /* тихий fallback */
+    }
+  });
+}
+
+if (els.updateAction) {
+  els.updateAction.addEventListener('click', async () => {
+    if (!api?.updater || !lastUpdaterState) return;
+    if (lastUpdaterState.status === 'available') {
+      els.updateAction.disabled = true;
+      await api.updater.download();
+    } else if (lastUpdaterState.status === 'downloaded') {
+      els.updateAction.disabled = true;
+      await api.updater.install();
+    }
+  });
+}
+
+if (els.updateDismiss) {
+  els.updateDismiss.addEventListener('click', () => {
+    els.updateBanner.hidden = true;
+  });
+}
+
 async function init() {
   try {
     if (!api || typeof api.meta !== 'function') throw new Error('preload недоступен');
@@ -139,6 +204,10 @@ async function init() {
     /* без meta не критично — статус запросим как есть */
   }
   await refreshStatus();
+  if (api?.updater) {
+    api.updater.onState(renderUpdater);
+    api.updater.check({ silent: true }).then(renderUpdater).catch(() => {});
+  }
 }
 
 // Для offscreen-скриншота (tests/ui-screenshot.mjs): перезапуск отрисовки

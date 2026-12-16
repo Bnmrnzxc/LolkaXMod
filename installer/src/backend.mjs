@@ -7,21 +7,26 @@
 //   node backend.mjs install   <dir> [--system-root <root>] [--auto-repatch|--no-auto-repatch]
 //   node backend.mjs uninstall <dir> [--system-root <root>]
 //   node backend.mjs restore   <dir> [--system-root <root>]
+//   node backend.mjs launch    <dir> [--system-root <root>]
 //
 // stdout — чистый JSON (одна строка), диагностика — stderr.
 // Коды выхода: 0 — успех; 2 — NO_BACKUP; 1 — прочие ошибки.
 //
 // GUI запускает backend через pkexec (см. pkexec.mjs) от root:
 //   pkexec env ELECTRON_RUN_AS_NODE=1 ELECTRON_NO_ASAR=1 <execPath> <backend.mjs> <cmd> <dir> ...
+// На win32 pkexec не используется — backend запускается напрямую.
 //
-// Бэкап: <binPath>.lolkaxmod.orig + <binPath>.lolkaxmod.orig.sha256.
+// Платформа бинарника (linux ELF / windows PE) определяется по magic-байтам
+// (detectPlatformBuf), а не по ОС хоста: подписи из patches.json выбираются
+// по платформе бинарника. Бэкап: <binPath>.lolkaxmod.orig + .sha256.
 // Существующий бэкап — нетронутый оригинал; при повторной установке не перезаписывается.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { detectClient } from './detect.mjs';
+import { detectClient, detectPlatformBuf, findBinPath, defaultBinPath } from './detect.mjs';
 import {
   libDir,
   applyPyPath,
@@ -31,6 +36,9 @@ import {
   installHooks,
   removeHooks,
   hookStatus,
+  repatchWinShortcuts,
+  restoreWinShortcuts,
+  winShortcutStatePath,
 } from './hooks.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -120,7 +128,9 @@ export function assertSafeTarget(binPath, systemRoot = '/') {
   if (st.isSymbolicLink()) {
     throw new BackendError('UNSAFE_TARGET', `цель — symlink: ${binPath}`);
   }
-  if (st.mode & 0o002) {
+  // На win32 mode-биты не отражают права Windows (fs возвращает 0o666/0o777) —
+  // world-writable-проверка имеет смысл только на POSIX.
+  if (process.platform !== 'win32' && st.mode & 0o002) {
     throw new BackendError('UNSAFE_TARGET', `цель world-writable (mode ${(st.mode & 0o777).toString(8)}): ${binPath}`);
   }
   const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -134,7 +144,7 @@ export function assertSafeTarget(binPath, systemRoot = '/') {
     const dst = lstatOrNull(dir);
     if (!dst) throw new BackendError('UNSAFE_TARGET', `каталог не существует: ${dir}`);
     if (dst.isSymbolicLink()) throw new BackendError('UNSAFE_TARGET', `каталог — symlink: ${dir}`);
-    if (dst.mode & 0o002) {
+    if (process.platform !== 'win32' && dst.mode & 0o002) {
       throw new BackendError('UNSAFE_TARGET', `каталог world-writable (mode ${(dst.mode & 0o777).toString(8)}): ${dir}`);
     }
     if (isRoot && dst.uid !== 0) {
@@ -153,18 +163,30 @@ function writeFileAtomic(target, buf, mode) {
   fs.renameSync(tmp, target);
 }
 
-export function loadSubs(patchesPath) {
+export function loadSubs(patchesPath, platform = 'linux') {
   let doc;
   try {
     doc = JSON.parse(fs.readFileSync(patchesPath, 'utf8'));
-  } catch (e) {
-    throw new BackendError('NO_PATCHES', `не удалось прочитать patches.json (${patchesPath}): ${e.message}`);
+  } catch (err) {
+    throw new BackendError('NO_PATCHES', `не удалось прочитать patches.json (${patchesPath}): ${err.message}`);
   }
-  const subs = doc?.platforms?.linux?.subs ?? [];
+  const subs = doc?.platforms?.[platform]?.subs;
   if (!Array.isArray(subs) || subs.length === 0) {
-    throw new BackendError('NO_PATCHES', 'patches.json не содержит linux-подстановок');
+    throw new BackendError('NO_PATCHES', `в patches.json нет подписей для платформы '${platform}'`);
   }
   return subs;
+}
+
+/** Платформа бинарника по magic-байтам ('linux' | 'windows') или null. */
+export function platformOfBin(binPath) {
+  const fd = fs.openSync(binPath, 'r');
+  try {
+    const head = Buffer.alloc(4);
+    const n = fs.readSync(fd, head, 0, 4, 0);
+    return n >= 2 ? detectPlatformBuf(head.subarray(0, n)) : null;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -204,22 +226,27 @@ function doStatus(installDir, patchesPath, systemRoot) {
   const backupExists = Boolean(
     binPath && fs.existsSync(backupPathFor(binPath)) && fs.existsSync(backupShaPathFor(binPath)),
   );
-  const hooks = hookStatus(systemRoot);
+  // Платформа бинарника — по magic-байтам (detect.mjs), а не по ОС хоста.
+  const platform = binPath ? platformOfBin(binPath) : null;
+  // autoRepatch: linux — lib dir + apply.py + patches.json; windows — JSON-состояние ярлыков.
   const autoRepatchInstalled =
-    fs.existsSync(libDir(systemRoot)) &&
-    fs.existsSync(applyPyPath(systemRoot)) &&
-    fs.existsSync(libPatchesPath(systemRoot));
+    platform === 'windows'
+      ? Boolean(binPath && fs.existsSync(winShortcutStatePath(binPath)))
+      : fs.existsSync(libDir(systemRoot)) &&
+        fs.existsSync(applyPyPath(systemRoot)) &&
+        fs.existsSync(libPatchesPath(systemRoot));
   return {
     ok: true,
     cmd: 'status',
+    platform,
     ...det,
     backupExists,
     autoRepatchInstalled,
-    hook: hooks.kind,
+    hook: hookStatus(systemRoot).kind,
   };
 }
 
-function doInstall(installDir, patchesPath, systemRoot, autoRepatch) {
+function doInstall(installDir, patchesPath, systemRoot, autoRepatch, opts = {}) {
   const det = detectClient(installDir, patchesPath);
   if (!det.found) throw new BackendError('NOT_FOUND', `клиент не найден в ${installDir}`);
   if (det.running) {
@@ -233,8 +260,14 @@ function doInstall(installDir, patchesPath, systemRoot, autoRepatch) {
     );
   }
 
-  const subs = loadSubs(patchesPath);
   const binPath = det.binPath;
+  // Платформа бинарника по magic-байтам: linux (ELF) -> linux-подписи,
+  // windows (PE/MZ) -> win-подписи. Работает и на Linux-хосте (тесты).
+  const platform = platformOfBin(binPath);
+  if (!platform) {
+    throw new BackendError('INCOMPATIBLE', `неизвестный формат бинарника (нет ELF/MZ-магии): ${binPath}`);
+  }
+  const subs = loadSubs(patchesPath, platform);
   const bakPath = backupPathFor(binPath);
   const shaPath = backupShaPathFor(binPath);
   const originalBuf = fs.readFileSync(binPath);
@@ -256,39 +289,61 @@ function doInstall(installDir, patchesPath, systemRoot, autoRepatch) {
     writeFileAtomic(binPath, buf, st.mode & 0o777);
   }
 
-  // Авто-перенакатч: lib dir + копия patches.json + apply.py + хуки ПМ.
+  // Авто-перенакат. Windows (PE): переключение ярлыков «Lolka X» на обёртку
+  // "<installerExe>" --launch "<lolkaDir>" + JSON-состояние с исходными
+  // свойствами. Linux (ELF): lib dir + копия patches.json + apply.py + хуки ПМ.
   let autoRepatchInfo = null;
   if (autoRepatch) {
-    const ld = libDir(systemRoot);
-    fs.mkdirSync(ld, { recursive: true, mode: 0o755 });
-    const hooks = installHooks(systemRoot);
-    fs.copyFileSync(patchesPath, libPatchesPath(systemRoot));
-    fs.copyFileSync(APPLY_PY_SRC, applyPyPath(systemRoot));
-    fs.chmodSync(applyPyPath(systemRoot), 0o755);
-    // root:root под root; при non-root --system-root — обычные права.
-    if (typeof process.getuid === 'function' && process.getuid() === 0) {
-      const targets = [
-        ld,
-        applyPyPath(systemRoot),
-        libPatchesPath(systemRoot),
-        ...(hooks.includes('pacman') ? [pacmanHookPath(systemRoot)] : []),
-        ...(hooks.includes('apt') ? [aptConfPath(systemRoot)] : []),
-      ];
-      for (const p of targets) {
-        try {
-          fs.chownSync(p, 0, 0);
-        } catch {
-          // нет прав — оставляем как есть
+    if (platform === 'windows') {
+      const lolkaDir = path.dirname(binPath);
+      const installerExe = opts.installerExe ?? process.execPath;
+      const rep = repatchWinShortcuts({
+        binPath,
+        lolkaDir,
+        installerExe,
+        dirs: opts.shortcutDirs,
+        runner: opts.runner,
+      });
+      autoRepatchInfo = {
+        enabled: true,
+        platform: 'windows',
+        shortcuts: rep.shortcuts,
+        statePath: rep.statePath,
+        installerExe,
+      };
+    } else {
+      const ld = libDir(systemRoot);
+      fs.mkdirSync(ld, { recursive: true, mode: 0o755 });
+      const hooks = installHooks(systemRoot);
+      fs.copyFileSync(patchesPath, libPatchesPath(systemRoot));
+      fs.copyFileSync(APPLY_PY_SRC, applyPyPath(systemRoot));
+      fs.chmodSync(applyPyPath(systemRoot), 0o755);
+      // root:root под root; при non-root --system-root — обычные права.
+      if (typeof process.getuid === 'function' && process.getuid() === 0) {
+        const targets = [
+          ld,
+          applyPyPath(systemRoot),
+          libPatchesPath(systemRoot),
+          ...(hooks.includes('pacman') ? [pacmanHookPath(systemRoot)] : []),
+          ...(hooks.includes('apt') ? [aptConfPath(systemRoot)] : []),
+        ];
+        for (const p of targets) {
+          try {
+            fs.chownSync(p, 0, 0);
+          } catch {
+            // нет прав — оставляем как есть
+          }
         }
       }
+      autoRepatchInfo = { enabled: true, platform: 'linux', libDir: ld, hooks };
     }
-    autoRepatchInfo = { enabled: true, libDir: ld, hooks };
   }
 
   return {
     ok: true,
     cmd: 'install',
     binPath,
+    platform,
     backupCreated,
     backupExists: fs.existsSync(bakPath),
     applied,
@@ -298,7 +353,7 @@ function doInstall(installDir, patchesPath, systemRoot, autoRepatch) {
   };
 }
 
-function doUninstall(installDir, patchesPath, systemRoot) {
+function doUninstall(installDir, patchesPath, systemRoot, opts = {}) {
   const det = detectClient(installDir, patchesPath);
   if (!det.found) throw new BackendError('NOT_FOUND', `клиент не найден в ${installDir}`);
   if (det.running) {
@@ -309,8 +364,9 @@ function doUninstall(installDir, patchesPath, systemRoot) {
     throw new BackendError('INCOMPATIBLE', 'несовместимая сборка — откатить подписи невозможно');
   }
 
-  const subs = loadSubs(patchesPath);
   const binPath = det.binPath;
+  const platform = platformOfBin(binPath);
+  const subs = loadSubs(patchesPath, platform ?? 'linux');
   const st = fs.lstatSync(binPath);
   const out = Buffer.from(fs.readFileSync(binPath));
   const reverted = [];
@@ -333,6 +389,17 @@ function doUninstall(installDir, patchesPath, systemRoot) {
     writeFileAtomic(binPath, out, st.mode & 0o777);
   }
 
+  // Windows: вернуть ярлыкам исходные TargetPath/Arguments/WorkingDirectory/
+  // IconLocation из JSON-состояния и удалить состояние.
+  let winShortcutsRestored = null;
+  if (platform === 'windows') {
+    winShortcutsRestored = restoreWinShortcuts({
+      binPath,
+      runner: opts.runner,
+      statePath: opts.shortcutStatePath,
+    });
+  }
+
   const removedHooks = removeHooks(systemRoot);
   let libRemoved = false;
   try {
@@ -346,14 +413,16 @@ function doUninstall(installDir, patchesPath, systemRoot) {
     ok: true,
     cmd: 'uninstall',
     binPath,
+    platform,
     reverted,
+    winShortcutsRestored,
     removedHooks,
     libRemoved,
     state: 'clean',
   };
 }
 
-function doRestore(installDir, patchesPath, systemRoot) {
+function doRestore(installDir, patchesPath, systemRoot, opts = {}) {
   const det = detectClient(installDir, patchesPath);
   if (!det.found) throw new BackendError('NOT_FOUND', `клиент не найден в ${installDir}`);
   if (det.running) {
@@ -362,6 +431,7 @@ function doRestore(installDir, patchesPath, systemRoot) {
   assertSafeTarget(det.binPath, systemRoot);
 
   const binPath = det.binPath;
+  const platform = platformOfBin(binPath);
   const bakPath = backupPathFor(binPath);
   const shaPath = backupShaPathFor(binPath);
   if (!fs.existsSync(bakPath) || !fs.existsSync(shaPath)) {
@@ -384,6 +454,15 @@ function doRestore(installDir, patchesPath, systemRoot) {
 
   const st = fs.lstatSync(binPath);
   writeFileAtomic(binPath, backupBuf, st.mode & 0o777);
+  // Windows: вернуть ярлыкам исходные свойства и удалить JSON-состояние.
+  let winShortcutsRestored = null;
+  if (platform === 'windows') {
+    winShortcutsRestored = restoreWinShortcuts({
+      binPath,
+      runner: opts.runner,
+      statePath: opts.shortcutStatePath,
+    });
+  }
   const removedHooks = removeHooks(systemRoot);
   // Ревью B2 #5: как в doUninstall — также удаляем lib dir (apply.py + patches.json).
   let libRemoved = false;
@@ -398,10 +477,112 @@ function doRestore(installDir, patchesPath, systemRoot) {
     ok: true,
     cmd: 'restore',
     binPath,
+    platform,
     sha256: actual,
+    winShortcutsRestored,
     removedHooks,
     libRemoved,
   };
+}
+
+/**
+ * Запуск Lolka X через обёртку установщика (C2b). Вызывается GUI-процессом
+ * с аргументом --launch <dir> (main.mjs) до создания BrowserWindow.
+ *
+ * Сценарии (клиент никогда не ломается):
+ *  - state 'patched'            — сразу запускаем LolkaX.exe;
+ *  - state 'clean'/'partial'    — клиент обновился: тихо перепатчим (install
+ *                                 без авто-перенаката хуков) и запускаем;
+ *  - state 'incompatible'       — пишем понятное сообщение и запускаем
+ *                                 обычный LolkaX.exe;
+ *  - not_found / ошибка детекта — сообщение; если бинарник всё же найден —
+ *                                 запускаем его, иначе ok:false.
+ *
+ * spawnFn инжектируется для юнит-тестов: (binPath, args, opts) => child.
+ */
+export function runLaunch(targetDir, opts = {}) {
+  const {
+    patchesPath = resolvePatchesPath(),
+    spawnFn = defaultSpawnFn,
+    log = (msg) => process.stderr.write(`lolkaxmod launch: ${msg}\n`),
+    systemRoot = '/',
+  } = opts;
+  const dir = path.resolve(targetDir || defaultBinPath() || process.cwd());
+  let det;
+  try {
+    det = detectClient(dir, patchesPath);
+  } catch (err) {
+    det = { found: false, state: 'not_found', binPath: null };
+    log(`ошибка детекта: ${err.message}`);
+  }
+
+  let binPath = det.binPath ?? null;
+  if (!binPath) {
+    // detect.mjs мог не найти бинарник по своему имени — пробруем findBinPath.
+    try {
+      binPath = findBinPath(dir) ?? null;
+    } catch {
+      binPath = null;
+    }
+  }
+  if (!binPath || !fs.existsSync(binPath)) {
+    return {
+      ok: false,
+      cmd: 'launch',
+      code: 'NOT_FOUND',
+      dir,
+      message: `Lolka X не найден в ${dir} — установите клиент и повторите`,
+      spawned: false,
+    };
+  }
+
+  let repatched = false;
+  let repatchInfo = null;
+  if (det.state === 'clean' || det.state === 'partial') {
+    // Клиент обновился и потерял патчи — тихо перепатчим перед запуском.
+    try {
+      repatchInfo = doInstall(dir, patchesPath, systemRoot, false, opts);
+      repatched = repatchInfo.applied.length > 0;
+      log(`клиент ${det.state} — применено подписей: ${repatchInfo.applied.length}`);
+    } catch (err) {
+      // Не перепатчили — но клиент всё равно запускается обычным образом.
+      log(`не удалось перепатчить (${err.code ?? 'ERROR'}: ${err.message}) — запускаю обычный LolkaX.exe`);
+    }
+  } else if (det.state === 'incompatible') {
+    log(
+      `сборка несовместима с patches.json (version=${det.version ?? 'неизвестна'}) — ` +
+        'запускаю обычный LolkaX.exe без патчей',
+    );
+  }
+
+  spawnFn(binPath, [], { cwd: path.dirname(binPath), detached: true });
+  return {
+    ok: true,
+    cmd: 'launch',
+    dir,
+    binPath,
+    state: det.state,
+    repatched,
+    repatchInfo,
+    spawned: true,
+  };
+}
+
+/** Запуск процесса по умолчанию (detached, без ожидания). */
+function defaultSpawnFn(binPath, args, spawnOpts = {}) {
+  let child;
+  try {
+    child = spawn(binPath, args, { detached: true, stdio: 'ignore', ...spawnOpts });
+  } catch (err) {
+    // ENOEXEC/EACCES/ENOENT прилетают синхронно от uv_spawn (напр. PE на Linux).
+    process.stderr.write(`lolkaxmod launch: не удалось запустить ${binPath}: ${err.message}\n`);
+    return null;
+  }
+  child.on('error', (err) => {
+    process.stderr.write(`lolkaxmod launch: ошибка запуска ${binPath}: ${err.message}\n`);
+  });
+  child.unref();
+  return child;
 }
 
 const HANDLERS = {
@@ -409,6 +590,7 @@ const HANDLERS = {
   install: doInstall,
   uninstall: doUninstall,
   restore: doRestore,
+  launch: (dir, patchesPath, systemRoot, autoRepatch, opts) => runLaunch(dir, { patchesPath, systemRoot, ...opts }),
 };
 
 function parseArgs(argv) {
@@ -429,7 +611,7 @@ function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!Object.hasOwn(HANDLERS, args.cmd ?? '') || !args.dir) {
     process.stderr.write(
-      'usage: backend.mjs <status|install|uninstall|restore> <dir> [--system-root <root>] [--auto-repatch|--no-auto-repatch]\n',
+      'usage: backend.mjs <status|install|uninstall|restore|launch> <dir> [--system-root <root>] [--auto-repatch|--no-auto-repatch]\n',
     );
     process.exit(1);
   }

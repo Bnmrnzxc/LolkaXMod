@@ -18,7 +18,14 @@
       </svg>
       <h1>LolkaXMod</h1>
       <span id="installer-version" class="installer-version"></span>
+      <button id="check-update-btn" class="icon-btn" type="button" title="Проверить обновления установщика" aria-label="Проверить обновления">↻</button>
     </header>
+
+    <section id="update-banner" class="update-banner" hidden aria-live="polite">
+      <span id="update-text" class="update-text"></span>
+      <button id="update-action-btn" class="update-action" type="button" hidden></button>
+      <button id="update-dismiss-btn" class="update-dismiss" type="button" title="Скрыть" aria-label="Скрыть" hidden>×</button>
+    </section>
 
     <section class="cards" aria-label="Состояние">
       <article class="card">

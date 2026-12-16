@@ -4,12 +4,13 @@
 // B3: выбор папки установки (dialog.showOpenDialog), targetDir во всех IPC,
 // задержка закрытия окна во время активной операции, meta (версия/папка).
 
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runBackend } from './src/pkexec.mjs';
 import { classifyBackendFailure } from './src/ui-state.mjs';
+import { createUpdaterController } from './src/updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SMOKE = process.env.LOLKAX_SMOKE === '1';
@@ -39,13 +40,13 @@ const BACKEND_PATH = resolveBackendPath();
 const DETECT_PATH = (app.isPackaged && process.resourcesPath && fs.existsSync(path.join(process.resourcesPath, 'detect.mjs')))
   ? path.join(process.resourcesPath, 'detect.mjs')
   : path.join(__dirname, 'src', 'detect.mjs');
-const { detectClient } = await import(DETECT_PATH);
+const { detectClient, defaultBinPath } = await import(pathToFileURL(DETECT_PATH).href);
 
 function defaultInstallDir() {
   if (process.env.LOLKAX_INSTALL_DIR) return process.env.LOLKAX_INSTALL_DIR;
-  return process.platform === 'win32'
-    ? path.join(process.env['PROGRAMFILES'] ?? 'C:\\Program Files', 'lolka-x')
-    : '/opt/lolka-x';
+  // C2b (ревью #1): на win32 — каталог бинарника по умолчанию
+  // (%LOCALAPPDATA%\Programs\Lolka X), а не C:\Program Files\lolka-x.
+  return process.platform === 'win32' ? path.dirname(defaultBinPath()) : '/opt/lolka-x';
 }
 
 function resolvePatchesPath() {
@@ -67,11 +68,41 @@ let selectedTargetDir = null;
 let activeOps = 0;
 let pendingClose = false;
 
+// --- C2b: режим обёртки --launch <dir> ----------------------------------------
+// Ярлык «Lolka X» на Windows переключён на "<installerExe>" --launch "<dir>":
+// процесс запускает runLaunch (тихий авто-перенакат при обновлении клиента +
+// запуск LolkaX.exe) и завершается БЕЗ создания BrowserWindow.
+function parseLaunchDir(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--launch') return argv[i + 1] ?? null;
+    if (a.startsWith('--launch=')) return a.slice('--launch='.length) || null;
+  }
+  return null;
+}
+// C2b (ревью #2): в упакованном Electron EXE argv[1] — первый флаг --launch
+// (Electron не резервирует argv[0]/argv[1] как в обычном node), поэтому
+// парсим с slice(1), а не slice(2).
+const LAUNCH_DIR = parseLaunchDir(process.argv.slice(1));
+
+if (LAUNCH_DIR) {
+  try {
+    const { runLaunch } = await import(pathToFileURL(BACKEND_PATH).href);
+    const result = runLaunch(LAUNCH_DIR, { patchesPath: resolvePatchesPath() });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    app.exit(result.ok ? 0 : 1);
+  } catch (err) {
+    process.stderr.write(`lolkaxmod launch: ${err?.stack ?? err}\n`);
+    app.exit(1);
+  }
+}
+
 function currentTargetDir(opts = {}) {
   return opts.targetDir || selectedTargetDir || defaultInstallDir();
 }
 
 function createWindow() {
+  const iconPath = path.join(__dirname, 'build', 'icon.png');
   mainWindow = new BrowserWindow({
     width: 380,
     height: 640,
@@ -79,6 +110,7 @@ function createWindow() {
     fullscreenable: false,
     backgroundColor: '#17191e', // графитовый фон (макет B)
     title: 'LolkaXMod Installer',
+    ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -205,14 +237,51 @@ ipcMain.handle('backend:install', (_event, opts = {}) => backendHandle('install'
 ipcMain.handle('backend:uninstall', (_event, opts = {}) => backendHandle('uninstall', opts));
 ipcMain.handle('backend:restore', (_event, opts = {}) => backendHandle('restore', opts));
 
+// --- C4: самообновление из GitHub Releases (electron-updater) -----------------
+let rawAutoUpdater = null;
+if (!SMOKE && !LAUNCH_DIR && app.isPackaged) {
+  try {
+    const mod = await import('electron-updater');
+    rawAutoUpdater = mod.default?.autoUpdater ?? mod.autoUpdater ?? null;
+  } catch {
+    rawAutoUpdater = null;
+  }
+}
+
+const updaterCtrl = createUpdaterController({
+  autoUpdater: rawAutoUpdater,
+  currentVersion: app.isPackaged ? app.getVersion() : PKG.version,
+  isPackaged: app.isPackaged,
+  platform: process.platform,
+  env: process.env,
+  openExternal: (url) => shell.openExternal(url),
+  onStateChange: (nextState) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('updater:state', nextState);
+    }
+  },
+});
+
+ipcMain.handle('updater:state', () => updaterCtrl.getState());
+ipcMain.handle('updater:check', (_event, opts = {}) => {
+  if (SMOKE) return updaterCtrl.getState();
+  return updaterCtrl.check({ silent: Boolean(opts?.silent) });
+});
+ipcMain.handle('updater:download', () => updaterCtrl.download());
+ipcMain.handle('updater:install', () => updaterCtrl.install());
+ipcMain.handle('updater:openRelease', () => updaterCtrl.openRelease());
+
 app.setName('LolkaXMod Installer');
 
-app.whenReady().then(() => {
-  createWindow();
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+// В режиме обёртки (--launch) GUI не создаётся: процесс уже завершён app.exit выше.
+if (!LAUNCH_DIR) {
+  app.whenReady().then(() => {
+    createWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
   });
-});
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

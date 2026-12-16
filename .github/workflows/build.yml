@@ -1,4 +1,4 @@
-name: Build LolkaXMod Installer (Linux)
+name: Build and Release LolkaXMod Installer
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   linux:
@@ -34,14 +34,15 @@ jobs:
         working-directory: installer
         run: npm run dist:linux
 
-      - name: Verify packaged resources
+      - name: Verify packaged resources and metadata
         working-directory: installer
         run: |
           set -euo pipefail
           for f in patches.json backend.mjs detect.mjs hooks.mjs lolkaxmod-hook-apply.py; do
             test -f "dist/linux-unpacked/resources/$f" || { echo "missing resources/$f"; exit 1; }
           done
-          echo "resources OK"
+          test -f dist/latest-linux.yml || { echo "missing dist/latest-linux.yml"; exit 1; }
+          echo "Linux resources + latest-linux.yml OK"
 
       - name: Checksums
         working-directory: installer
@@ -52,9 +53,9 @@ jobs:
             [ -e "$f" ] || continue
             sha256sum "$f" > "$f.sha256"
           done
-          ls -la *.AppImage *.deb *.sha256
+          ls -la *.AppImage *.deb *.sha256 latest-linux.yml
 
-      - name: Upload artifacts
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
           name: lolkaxmod-installer-linux
@@ -62,4 +63,120 @@ jobs:
             installer/dist/*.AppImage
             installer/dist/*.deb
             installer/dist/*.sha256
+            installer/dist/latest-linux.yml
           if-no-files-found: error
+
+  windows:
+    name: Windows (NSIS Setup EXE)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: installer/package-lock.json
+
+      - name: Install dependencies
+        working-directory: installer
+        run: npm ci
+
+      - name: Run tests
+        working-directory: installer
+        run: npm test
+
+      - name: Build Windows NSIS installer
+        working-directory: installer
+        run: npm run dist:win
+
+      - name: Verify packaged resources and metadata
+        working-directory: installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in @('patches.json', 'backend.mjs', 'detect.mjs', 'hooks.mjs')) {
+            if (-not (Test-Path "dist/win-unpacked/resources/$f")) {
+              throw "missing resources/$f"
+            }
+          }
+          if (-not (Test-Path 'dist/latest.yml')) {
+            throw 'missing dist/latest.yml'
+          }
+          Write-Host 'Windows resources + latest.yml OK'
+
+      - name: Checksums
+        working-directory: installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location dist
+          Get-ChildItem -Filter '*.exe' | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)" | Set-Content -Encoding ascii -NoNewline "$($_.Name).sha256"
+            "`n" | Add-Content -Encoding ascii -NoNewline "$($_.Name).sha256"
+          }
+          Get-ChildItem -Name '*.exe', '*.blockmap', '*.sha256', 'latest.yml'
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lolkaxmod-installer-windows
+          path: |
+            installer/dist/*.exe
+            installer/dist/*.exe.blockmap
+            installer/dist/*.sha256
+            installer/dist/latest.yml
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [linux, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: lolkaxmod-installer-linux
+          path: release-assets
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: lolkaxmod-installer-windows
+          path: release-assets
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -la release-assets
+          cat > release-notes.md <<'EOF'
+          ## LolkaXMod Installer
+
+          Графический установщик патча для нативного клиента **Lolka X** (Windows и Linux):
+          - разблокирует выбор качества (`480p…4K`) и `30 / 60 / 90 fps` в окне запуска стрима и во время эфира;
+          - создаёт резервную копию оригинала с проверкой SHA-256 и поддерживает полный откат;
+          - автоматически перенакатывает патч после обновлений Lolka X (`pacman`/`apt`-хуки на Linux, лёгкая обёртка ярлыков `--launch` на Windows без прав администратора);
+          - проверяет и устанавливает обновления установщика напрямую из GitHub Releases.
+
+          ### Файлы релиза
+          - **Windows (x64):** `LolkaXMod-Installer-*-Setup.exe`
+          - **Linux (x86-64):** `LolkaXMod-Installer-*-x86_64.AppImage` или `LolkaXMod-Installer-*-x86_64.deb`
+          - Контрольные суммы: `*.sha256`; метаданные автообновления: `latest.yml`, `latest-linux.yml`.
+
+          > На Arch Linux и других системах без `fuse2` запускайте `AppImage` через `APPIMAGE_EXTRACT_AND_RUN=1 ./LolkaXMod-Installer-*.AppImage`.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "LolkaXMod Installer $TAG" \
+              --notes-file release-notes.md
+          fi

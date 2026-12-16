@@ -38,7 +38,38 @@
     },
     "windows": {
       "name": "premium-flags",
-      "subs": []
+      "subs": [
+        {
+          "id": "permissions-0x233",
+          "desc": "this+0x233 permissions&1 -> 1 (ElectronSourcePicker ctor)",
+          "orig": "2401888633020000",
+          "patched": "b001888633020000"
+        },
+        {
+          "id": "tier-0x234",
+          "desc": "this+0x234 tier>0 -> 1 (AuthStore+0x274)",
+          "orig": "83bb74020000000f9fc0888634020000",
+          "patched": "83bb7402000000c68634020000019090"
+        },
+        {
+          "id": "instream-resolution-gate",
+          "desc": "streamResolutionOptions: je +0x11c -> 6x nop (in-stream quality)",
+          "orig": "0f84d4000000488d4df0",
+          "patched": "909090909090488d4df0"
+        },
+        {
+          "id": "instream-60fps-gate",
+          "desc": "streamFpsOptions: mov byte [rsp+0xc8],1 -> ,0 (60fps locked)",
+          "orig": "83fe01c68424c800000001",
+          "patched": "83fe01c68424c800000000"
+        },
+        {
+          "id": "instream-90fps-gate",
+          "desc": "streamFpsOptions: xor dil,1 -> mov dil,0 (90fps locked)",
+          "orig": "4080f70140887c2460",
+          "patched": "40c6c70040887c2460"
+        }
+      ]
     }
   }
 }

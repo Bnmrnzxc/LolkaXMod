@@ -14,17 +14,24 @@
 //
 // Facts:
 // - Путь по умолчанию на Linux: /opt/lolka-x (бинарник /opt/lolka-x/bin/lolka-x).
+// - Путь по умолчанию на Windows: %LOCALAPPDATA%\Programs\Lolka X\LolkaX.exe.
 // - Версия (напр. "2.0.65") хранится внутри бинарника как UTF-16LE-строка и
 //   читается прямо из файла — без зависимости от pacman -Q / dpkg.
+// - На Windows (PE) версия читается из ресурса версии (VS_FIXEDFILEINFO,
+//   сигнатура 0xFEEF04BD в секции .rsrc) — readPeVersion().
+// - Платформа для выбора подписей определяется по magic-байтам бинарника
+//   (ELF -> linux, MZ -> windows), а не по ОС хоста: ручная папка/файл с
+//   LolkaX.exe детектируется на любой ОС.
 // - Сигнатуры подстановок берутся из patches.json (schemaVersion=1,
 //   platforms.<linux|windows>.subs[].orig/patched — hex-байты).
 
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 
-// Кандидаты расположения бинарника внутри installDir (Linux-first, Windows — заглушка до B2).
-const BIN_CANDIDATES = ['bin/lolka-x', 'lolka-x', 'bin/lolka-x.exe', 'lolka-x.exe'];
+// Кандидаты расположения бинарника внутри installDir (Linux + Windows).
+const BIN_CANDIDATES = ['bin/lolka-x', 'lolka-x', 'LolkaX.exe', 'bin/lolka-x.exe', 'lolka-x.exe'];
 
 /** hex-строка -> Buffer; null если строка невалидна. */
 function hexToBuf(hex) {
@@ -88,8 +95,91 @@ export function extractVersion(buf) {
   return candidates[0].v;
 }
 
-/** Первый существующий бинарник клиента внутри installDir; null если нет. */
+/** Путь к бинарнику по умолчанию: linux /opt/lolka-x/bin/lolka-x, win %LOCALAPPDATA%\Programs\Lolka X\LolkaX.exe. */
+export function defaultBinPath() {
+  if (process.platform === 'win32') {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(base, 'Programs', 'Lolka X', 'LolkaX.exe');
+  }
+  return '/opt/lolka-x/bin/lolka-x';
+}
+
+/** Платформа бинарника по magic-байтам: 'linux' (ELF), 'windows' (PE/MZ) или null. */
+export function detectPlatformBuf(buf) {
+  if (buf.length >= 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return 'linux';
+  if (buf.length >= 2 && buf[0] === 0x4d && buf[1] === 0x5a) return 'windows';
+  return null;
+}
+
+/**
+ * Версия клиента из PE-ресурса версии (VS_FIXEDFILEINFO).
+ * DOS header (e_lfanew @ 0x3C) -> PE header -> секция .rsrc ->
+ * сигнатура 0xFEEF04BD -> dwFileVersionMS/LS. Возвращает "major.minor.patch"
+ * (или "major.minor.patch.build", если build !== 0); null если не PE/нет ресурса.
+ */
+export function readPeVersion(filePath) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const head = Buffer.alloc(0x200);
+    const nHead = fs.readSync(fd, head, 0, head.length, 0);
+    if (nHead < 0x40 || head.toString('latin1', 0, 2) !== 'MZ') return null;
+    const peOff = head.readUInt32LE(0x3c);
+    const pe = Buffer.alloc(24 + 240 + 40 * 16);
+    const nPe = fs.readSync(fd, pe, 0, pe.length, peOff);
+    if (nPe < 24 || pe.toString('latin1', 0, 4) !== 'PE\0\0') return null;
+    const nSections = pe.readUInt16LE(6);
+    const sizeOpt = pe.readUInt16LE(20);
+    const secOff = 24 + sizeOpt;
+    let rsrc = null;
+    for (let i = 0; i < nSections; i++) {
+      const s = secOff + i * 40;
+      if (pe.toString('latin1', s, s + 8).replace(/\0+$/, '') !== '.rsrc') continue;
+      rsrc = { size: pe.readUInt32LE(s + 16), ptr: pe.readUInt32LE(s + 20) };
+      break;
+    }
+    if (!rsrc || rsrc.size === 0) return null;
+    const sec = Buffer.alloc(Math.min(rsrc.size, 64 * 1024));
+    const nSec = fs.readSync(fd, sec, 0, sec.length, rsrc.ptr);
+    const sig = Buffer.from([0xbd, 0x04, 0xef, 0xfe]); // VS_FIXEDFILEINFO
+    const idx = sec.indexOf(sig);
+    if (idx === -1 || idx + 16 > nSec) return null;
+    const ms = sec.readUInt32LE(idx + 8);
+    const ls = sec.readUInt32LE(idx + 12);
+    const major = ms >>> 16;
+    const minor = ms & 0xffff;
+    const patch = ls >>> 16;
+    const build = ls & 0xffff;
+    return build !== 0 ? `${major}.${minor}.${patch}.${build}` : `${major}.${minor}.${patch}`;
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Бинарник клиента по пути installDir: либо файл (проверяется magic-байтом
+ * ELF/MZ — ручная выборка LolkaX.exe/lolka-x на любой ОС), либо каталог
+ * с кандидатами BIN_CANDIDATES. null если не найдено.
+ */
 export function findBinPath(installDir) {
+  let st;
+  try {
+    st = fs.statSync(installDir);
+  } catch {
+    return null;
+  }
+  if (st.isFile()) {
+    const fd = fs.openSync(installDir, 'r');
+    let head;
+    try {
+      head = Buffer.alloc(4);
+      fs.readSync(fd, head, 0, 4, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return detectPlatformBuf(head) ? installDir : null;
+  }
   for (const cand of BIN_CANDIDATES) {
     const p = path.join(installDir, cand);
     if (fs.existsSync(p)) return p;
@@ -167,7 +257,8 @@ export function isRunning(binPath) {
  * Детекция состояния клиента Lolka X в installDir по подписям patchesPath.
  * Только чтение: бинарник и patches.json не изменяются.
  *
- * @param {string} installDir каталог установки (linux: /opt/lolka-x)
+ * @param {string} [installDir] каталог установки (linux: /opt/lolka-x; windows:
+ *   %LOCALAPPDATA%\Programs\Lolka X) или путь к бинарнику; по умолчанию defaultBinPath()
  * @param {string} patchesPath путь к patches.json (schemaVersion=1)
  */
 export function detectClient(installDir, patchesPath) {
@@ -182,26 +273,31 @@ export function detectClient(installDir, patchesPath) {
   };
 
   // 1) Ищем бинарник.
-  const binPath = findBinPath(installDir);
+  const binPath = findBinPath(installDir ?? defaultBinPath());
   if (!binPath) return result;
   result.found = true;
   result.binPath = binPath;
 
-  // 2) Подписи для текущей платформы.
+  // 2) Читаем бинарник один раз.
+  const buf = fs.readFileSync(binPath);
+  result.running = isRunning(binPath);
+
+  // Платформа — по magic-байтам бинарника (ручная выборка LolkaX.exe
+  // на любой ОС), fallback — платформа хоста.
+  const platform = detectPlatformBuf(buf) ?? (process.platform === 'win32' ? 'windows' : 'linux');
+
+  // 3) Версия: PE -> ресурс версии, ELF -> UTF-16LE-строка в бинарнике.
+  result.version = platform === 'windows' ? readPeVersion(binPath) ?? extractVersion(buf) : extractVersion(buf);
+
+  // 4) Подписи для определённой платформы.
   let subs = [];
   try {
     const doc = JSON.parse(fs.readFileSync(patchesPath, 'utf8'));
-    const platform = process.platform === 'win32' ? 'windows' : 'linux';
     subs = doc?.platforms?.[platform]?.subs ?? [];
   } catch {
     subs = []; // нет patches.json — считаем, что подписей нет
   }
   result.totalCount = subs.length;
-
-  // 3) Читаем бинарник один раз.
-  const buf = fs.readFileSync(binPath);
-  result.version = extractVersion(buf);
-  result.running = isRunning(binPath);
 
   // Пустой или отсутствующий patches.json: подписей нет — состояние не заявляем.
   if (subs.length === 0) {

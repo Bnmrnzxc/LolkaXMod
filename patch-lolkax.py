@@ -39,9 +39,12 @@ premium-флагов. Один патч вместо костылей под к�
 состояние байтов (scan-страховка). Идемпотентен.
 
 Использование:
-  sudo python3 patch-lolkax.py               # применить
+  sudo python3 patch-lolkax.py               # применить (платформа auto)
   sudo python3 patch-lolkax.py --revert      # откатить (вернуть оригинал)
   python3 patch-lolkax.py --check [binpath]  # read-only статус подстановок
+  python3 patch-lolkax.py --platform windows lolka-x-win/extracted/LolkaX.exe
+Платформа определяется по magic-байтам файла (ELF -> linux, MZ -> windows);
+--platform {auto,linux,windows} переопределяет автоопределение.
 """
 import json
 import sys
@@ -49,14 +52,26 @@ from pathlib import Path
 
 DEFAULT_BIN = "/opt/lolka-x/bin/lolka-x"
 PATCHES_JSON = Path(__file__).resolve().parent / "patches.json"
-PLATFORM = "linux"
+PLATFORMS = ("auto", "linux", "windows")
 
 
-def load_patch() -> dict:
+def detect_platform(data: bytes) -> str:
+    """Платформа по magic-байтам: ELF -> linux, MZ (PE) -> windows."""
+    if data[:4] == b"\x7fELF":
+        return "linux"
+    if data[:2] == b"MZ":
+        return "windows"
+    raise SystemExit(
+        "ERROR: не удалось определить платформу по magic-байтам "
+        "(ожидался ELF \\x7fELF или PE MZ); укажите --platform linux|windows"
+    )
+
+
+def load_patch(platform: str) -> dict:
     """Прочитать сигнатуры из patches.json (рядом со скриптом)."""
     with open(PATCHES_JSON, "rb") as f:
         doc = json.load(f)
-    plat = doc["platforms"][PLATFORM]
+    plat = doc["platforms"][platform]
     subs = [
         {
             "id": s["id"],
@@ -68,7 +83,7 @@ def load_patch() -> dict:
     ]
     if not subs:
         raise SystemExit(
-            f"ERROR: в {PATCHES_JSON} нет подстановок для платформы {PLATFORM!r}"
+            f"ERROR: в {PATCHES_JSON} нет подстановок для платформы {platform!r}"
         )
     return {"name": plat["name"], "subs": subs}
 
@@ -129,12 +144,25 @@ def main() -> None:
     revert = "--revert" in args
     check = "--check" in args
     args = [a for a in args if a not in ("--revert", "--check")]
-    binpath = args[0] if args else DEFAULT_BIN
 
-    patch = load_patch()
+    platform = "auto"
+    if "--platform" in args:
+        i = args.index("--platform")
+        if i + 1 >= len(args) or args[i + 1].startswith("--"):
+            raise SystemExit(f"ERROR: --platform требует значение {PLATFORMS}")
+        platform = args[i + 1]
+        args = args[:i] + args[i + 2 :]
+    if platform not in PLATFORMS:
+        raise SystemExit(f"ERROR: --platform должен быть одним из {PLATFORMS}")
+
+    binpath = args[0] if args else DEFAULT_BIN
 
     with open(binpath, "rb") as f:
         data = bytearray(f.read())
+
+    if platform == "auto":
+        platform = detect_platform(bytes(data))
+    patch = load_patch(platform)
 
     if check:
         run_check(data, patch, binpath)
